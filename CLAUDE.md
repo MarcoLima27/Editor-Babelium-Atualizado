@@ -71,7 +71,16 @@ Fichas BabeliUM habituais:
 - Ensaio: "Identifique e corrija", "Escreva…". A chave vai para `rubric` (graderinfo, só o docente vê).
 - Ignora "Nome: ___ Data: ___" e tabelas de instruções do template.
 
-Template BabeliUM (Guia Rápido): opções a) b) c) com `*` na correta e V/F com `(V)`/`(F)`.
+Template BabeliUM (Guia Rápido): opções a) b) c) com `*` na correta (em linhas próprias ou na mesma linha da
+pergunta: "1. Eu ___ em Braga. a) moro * b) moras") e V/F com `(V)`/`(F)`. "AULA:"/"TEMA:" são cabeçalho, não
+secção. "Compreensão da Escrita"/"do Oral" dão a competência. Sem títulos de secção, as questões ficam "Exercício I…".
+
+Outros formatos: associação em listas sem tabela ("A) …" + "Excerto 1: …"); instrução a negrito com numeração do
+Word ou com "II." escrito à mão, mesmo sem palavra-chave; item a)/1. com a linha de alíneas por baixo
+("a) Usa  b) Usas  c) Usar"); alíneas com lacuna ("a) comunicar → ___") são lacunas, não opções. Chave de escolha
+múltipla só com a letra ("A") e chave V/F separada por espaços ("a) V  b) F") também são lidas.
+
+Chave sem coluna de secção (cabeçalho só I | II | III…) também é lida.
 
 **Chave de respostas:** a tabela depois do parágrafo "Chave de respostas" tem as linhas = secção e as colunas = I, II, III.
 Formatos de célula já vistos:
@@ -87,7 +96,14 @@ Formatos de célula já vistos:
 |---|---|---|---|---|
 | Curso_Semestral_de_PLE_A2.TA3 | 11 | 0 | 0 | 6 exercícios |
 | Curso_Semestral_de_PLE_A2.TA4 | 10 | 0 | 0 | 4 |
-| Curso_Semestral_de_PLE_A2.TA5 | 15 | 0 | 1 (nota do docente na lacuna 6, intencional) | 6 |
+| Curso_Semestral_de_PLE_A2.TA5 | 15 | 0 | 1 (nota do docente na lacuna 6 e «já» repetido na lacuna 3, intencionais) | 6 |
+| Curso_Semestral_de_PLE_A2.TA7 | 10 | 0 | 0 | 6 |
+| Curso_Semestral_de_PLE_A2.TA8 | 14 | 0 | 2 («sugestão:» em Gramática I; «já» repetido em Gramática II, intencionais) | 6 |
+| Curso_Semestral_de_PLE_A2.TA9 | 8 | 0 | 1 («já» repetido em Gramática II, intencional) | 6 |
+| Curso_Semestral_de_PLE_A2.TA10 | 7 | 0 | 1 (pronome repetido na chave do V, intencional) | 5 |
+
+Template BabeliUM vazio (`Template BabeliUM.docx`): 19 questões, 9 erros só por campos por preencher; as alíneas
+na mesma linha com `*` são lidas corretamente.
 
 As fichas reais **não estão no repositório**. Pedir ao Marco a pasta onde estão para os testes de regressão
 (sugestão: uma pasta `fichas_teste/` fora do git ou no `.gitignore`).

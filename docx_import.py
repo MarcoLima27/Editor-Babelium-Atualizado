@@ -42,7 +42,7 @@ INSTRUCOES = [
     ("cloze", ["complete", "preencha", "conjugue", "fill in", "fill the"]),
     ("essay", ["identifique e corrija", "identifique os erros", "corrija", "escreva", "redija", "responda",
                "descreva", "comente", "justifique", "reescreva", "transforme", "write", "describe", "answer the",
-               "rewrite"]),
+               "rewrite", "reorganize", "reordene", "ordene", "ponha por ordem", "put in order"]),
 ]
 
 COMPETENCIA_POR_SECCAO = {
@@ -61,6 +61,7 @@ NUMBERED = re.compile(r"^\s*(\d{1,2})\s*[\.\)]\s+(.*)$")
 CHOICE_BOX = re.compile(r"\(\s*([xX✓✔]?)\s*\)")         # "( )" ou "(x)" antes de cada opção
 TF_MARK = re.compile(r"\s*[\(\[]\s*([VFTvft])\s*[\)\]]\s*$")
 EMPTY_BOX = re.compile(r"\s*[\(\[]\s*[\)\]]\s*$")
+IDENTIFICACAO = re.compile(r"^\s*(tema|aula|unidade)\b[^:\n]{0,12}:", re.I)   # "TEMA 10: …", "AULA: ___"
 CABECALHO = re.compile(r"^\s*((nome|data|turma|n\.?º|número|curso|docente|professor\(a\)?|name|date|class|teacher)\s*:\s*_*\s*)+$", re.I)
 NIVEL_TITULO = re.compile(r"\bn[íi]vel\s+([ABC][12])\b", re.I)
 ROMANOS = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10}
@@ -119,6 +120,19 @@ def _e_titulo_seccao(paragraph, txt: str) -> bool:
     if NUMBERED.match(txt) or OPTION_LINE.match(txt) or GAP_WORD.search(txt):
         return False
     return tipo_por_instrucao(txt) is None
+
+
+def _e_instrucao(paragraph, txt: str) -> bool:
+    """Instrução de exercício: reconhecida pelas palavras-chave ou pela estrutura das fichas
+    (parágrafo todo a negrito com numeração automática do Word, como 'I.', 'II.')."""
+    if (OPTION_LINE.match(txt) or NUMBERED.match(txt) or GAP_WORD.search(txt)
+            or _linha_de_opcoes(txt) or len(txt) >= 300):
+        return False
+    if tipo_por_instrucao(txt):
+        return True
+    numerado = paragraph._p.pPr is not None and paragraph._p.pPr.numPr is not None
+    romano_manual = bool(re.match(r"^\s*[IVX]{1,4}\s*[\.\)]\s+\S", txt))     # "II. Encontre…"
+    return (numerado or romano_manual) and _todo_negrito(paragraph)
 
 
 def _tabela_e_instrucao(table) -> bool:
@@ -293,9 +307,19 @@ def _escolha_multipla(instr: str, linhas: List[str], ctx: dict) -> List[Question
 
 
 def _verdadeiro_falso(instr: str, linhas: List[str], ctx: dict) -> List[Question]:
-    q = _nova("truefalse", instr or "Classifique as afirmações como verdadeiras ou falsas.", ctx)
+    def e_afirmacao(l):
+        return bool(ITEM_LABEL.match(l) or TF_MARK.search(l) or EMPTY_BOX.search(l) or _marcada(l)[1])
+
+    # texto de leitura antes da 1.ª afirmação (sem rótulo nem "( )") -> fica no enunciado
+    texto = []
+    if any(e_afirmacao(l) for l in linhas):
+        while linhas and not e_afirmacao(linhas[0]):
+            texto.append(linhas.pop(0))
+    enunciado = "\n".join(p for p in [instr] + texto if p) or "Classifique as afirmações como verdadeiras ou falsas."
+    q = _nova("truefalse", enunciado, ctx)
     q.tf_require_correction = "corrij" in instr.lower() or "correct" in instr.lower()
     sem_marca = 0
+    rotulos = []
     for l in linhas:
         m_item = ITEM_LABEL.match(l)
         txt = m_item.group(2) if m_item else l
@@ -310,9 +334,11 @@ def _verdadeiro_falso(instr: str, linhas: List[str], ctx: dict) -> List[Question
         sem_marca += 0 if marcada else 1
         if txt.strip():
             q.options.append(ChoiceOption(new_id("o"), txt.strip(), valor))
+            rotulos.append(m_item.group(1).lower() if m_item else "")
     if sem_marca:
         q.import_notes.append(f"{sem_marca} afirmação(ões) sem V/F indicado — confirme as respostas.")
     q._sem_marca = sem_marca
+    q._rotulos = rotulos
     return [q]
 
 
@@ -330,18 +356,103 @@ def _associacao(instr: str, linhas: List[str], tab: dict, ctx: dict) -> Question
     return q
 
 
+LISTA_LETRA = re.compile(r"^\s*\(?([a-hA-H])[\)\.]\s+(.*)$")
+LISTA_NUMERO = re.compile(r"^\s*(?:[^\W\d]{2,20}\s+)?(\d{1,2})\s*[:\.\)]\s*(.*)$")
+
+
+def _associacao_em_lista(linhas: List[str]) -> Optional[dict]:
+    """Associação sem tabela: uma lista com letras (A) B) C)) e outra com números
+    ("1.", "1:", "Excerto 1:"). Os itens numerados são o lado esquerdo; as letras, as respostas."""
+    esq, dir_ = [], []
+    for l in linhas:
+        m_l, m_n = LISTA_LETRA.match(l), LISTA_NUMERO.match(l)
+        if m_l:
+            dir_.append((m_l.group(1).upper(), m_l.group(2).strip()))
+        elif m_n and m_n.group(2).strip():
+            esq.append((m_n.group(1), m_n.group(2).strip()))
+        elif not l.rstrip().endswith(":"):       # só se aceitam cabeçalhos como "Títulos:"
+            return None
+    if len(esq) >= 2 and len(dir_) >= 2:
+        return {"esq": esq, "dir": dir_}
+    return None
+
+
+def _opcoes_na_linha(l: str) -> Optional[Tuple[str, List[str]]]:
+    """'1. Eu _______ em Braga.   a) moro *   b) moras' -> ('1. Eu _______ em Braga.', ['moro *', 'moras']).
+    Só conta quando há pelo menos duas alíneas a), b)… pela ordem dentro da mesma linha."""
+    marcas = list(re.finditer(r"(?:(?<=\s)|^)\(?([a-hA-H])\)\s", l))
+    seq = []
+    for m in marcas:
+        if ord(m.group(1).lower()) - 97 == len(seq):
+            seq.append(m)
+    if len(seq) < 2:
+        return None
+    cortes = [m.start() for m in seq] + [len(l)]
+    opcoes = [re.sub(r"^\(?[a-hA-H]\)\s*", "", l[a:b]).strip() for a, b in zip(cortes, cortes[1:])]
+    return l[:cortes[0]].strip(), opcoes
+
+
+def _escolha_em_linha(instr: str, linhas: List[str], ctx: dict) -> List[Question]:
+    """Alíneas na mesma linha, depois da pergunta (template) ou numa linha só por baixo dela:
+       '1. Eu ___ em Braga. a) moro * b) moras'   ou   'a) ___ menos tempo. (usar)' + 'a) Usa  b) Usas'."""
+    grupos, stem = [], []
+    for l in linhas:
+        r = _opcoes_na_linha(l)
+        if r is None:
+            stem.append(l)
+            continue
+        antes, opcoes = r
+        if antes:
+            stem.append(antes)
+        grupos.append({"stem": stem, "opts": opcoes})
+        stem = []
+    comum = []
+    if grupos and len(grupos[0]["stem"]) > 1:          # texto antes da 1.ª pergunta
+        comum, grupos[0]["stem"] = grupos[0]["stem"][:-1], grupos[0]["stem"][-1:]
+    perguntas = []
+    for g in grupos:
+        m = ITEM_LABEL.match(g["stem"][0]) if g["stem"] else None
+        enunciado = "\n".join(([m.group(2)] + g["stem"][1:]) if m else g["stem"]).strip()
+        opcoes = [_marcada(o) for o in g["opts"]]
+        n_certas = sum(1 for _, c in opcoes if c)
+        partes = [instr] + (comum if len(grupos) == 1 else []) + [enunciado]
+        q = _nova("multichoice_multi" if n_certas > 1 else "multichoice_single",
+                  "\n".join(p for p in partes if p and p.strip()), ctx)
+        q.options = [ChoiceOption(new_id("o"), t, c) for t, c in opcoes]
+        if n_certas == 0:
+            q.import_notes.append("Nenhuma opção marcada com * — indique a resposta correta.")
+        q._item = m.group(1).lower() if m else ""
+        perguntas.append(q)
+    if stem:                                            # texto depois da última pergunta
+        q = _nova("description", "\n".join(stem), ctx)
+        q.import_notes.append("Texto depois das perguntas — importado como Texto de Apoio. Confirme.")
+        perguntas.append(q)
+    if comum and len(grupos) > 1:
+        perguntas.insert(0, _nova("description", "\n".join(comum), ctx))
+    return perguntas
+
+
 def classificar_bloco(instr: str, linhas: List[str], tabelas: list, ctx: dict) -> List[Question]:
     """Decide o tipo de um bloco e devolve as perguntas correspondentes."""
-    linhas = [l for l in linhas if l.strip()]
+    linhas = [l.strip() for l in linhas if l.strip()]
     sugestao = tipo_por_instrucao(instr) if instr else None
     tem_parenteses = any(_linha_de_opcoes(l) for l in linhas)
-    tem_opcoes = sum(1 for l in linhas if OPTION_LINE.match(l)) >= 2 and sugestao not in ("essay", "truefalse")
+    # alíneas com lacuna ("a) comunicar → ____") são itens a preencher, não opções
+    tem_opcoes = (sum(1 for l in linhas if OPTION_LINE.match(l) and not GAP_WORD.search(l)) >= 2
+                  and sugestao not in ("essay", "truefalse"))
     tem_lacunas = any(GAP_WORD.search(l) for l in linhas) or bool(GAP_WORD.search(instr or ""))
 
     if tabelas and sugestao in (None, "matching"):
         tab = _tabela_associacao(tabelas[0])
         if tab and tab["dir"]:
             return [_associacao(instr, linhas, tab, ctx)]
+    if not tabelas and sugestao == "matching":
+        tab = _associacao_em_lista(linhas)
+        if tab:
+            q = _associacao(instr, [], tab, ctx)
+            if "Pares definidos pela ordem das linhas — confirme as correspondências." not in q.import_notes:
+                q.import_notes.append("Pares definidos pela ordem das linhas — confirme as correspondências.")
+            return [q]
 
     # tabelas que não são de associação passam a texto
     for t in tabelas:
@@ -354,6 +465,8 @@ def classificar_bloco(instr: str, linhas: List[str], tabelas: list, ctx: dict) -
         return _escolha_parenteses(instr, linhas, ctx)
     if sugestao == "truefalse":
         return _verdadeiro_falso(instr, linhas, ctx)
+    if sugestao != "essay" and any(_opcoes_na_linha(l) for l in linhas):
+        return _escolha_em_linha(instr, linhas, ctx)
     if tem_opcoes:
         return _escolha_multipla(instr, linhas, ctx)
     if tem_lacunas:
@@ -384,20 +497,24 @@ def _ler_chave(tabelas: list) -> Dict[Tuple[str, int], str]:
     """Tabela Secção × I, II, III… -> {(secção normalizada, n.º do exercício): texto}"""
     chave = {}
     for t in tabelas:
-        colunas = None
+        colunas, sem_seccao = None, False
         for row in t.rows:
             cells = [c.text.strip() for c in _celulas(row)]
             if len(cells) < 2:
                 continue
-            romanos = [ROMANOS.get(c.strip().upper().rstrip(".")) for c in cells[1:]]
-            if all(romanos):
-                colunas = romanos
+            romanos = [ROMANOS.get(c.strip().upper().rstrip(".")) for c in cells]
+            if all(romanos):                 # cabeçalho I | II | III… sem coluna de secção
+                colunas, sem_seccao = romanos, True
+                continue
+            if all(romanos[1:]):
+                colunas, sem_seccao = romanos[1:], False
                 continue
             if colunas is None:
                 colunas = list(range(1, len(cells)))
-            for n, txt in zip(colunas, cells[1:]):
+            secao, respostas = ("", cells) if sem_seccao else (_norm(cells[0]), cells[1:])
+            for n, txt in zip(colunas, respostas):
                 if txt.strip():
-                    chave[(_norm(cells[0]), n)] = txt.strip()
+                    chave[(secao, n)] = txt.strip()
     return chave
 
 
@@ -426,19 +543,21 @@ def _aplicar_chave(qs: List[Question], txt: str) -> bool:
     tipo = qs[0].moodle_type
 
     if tipo.startswith("multichoice"):
-        num_letra = re.findall(r"(?<![\w])(\d{1,2})\s*[-–—]\s*\(?([a-hA-H])\b", txt)
+        # "1-b", "2 – a/ d" (várias corretas separadas por "/")
+        num_letra = re.findall(r"(?<![\w])(\d{1,2})\s*[-–—]\s*(\(?[a-hA-H]\)?(?![\w])(?:\s*/\s*\(?[a-hA-H]\)?(?![\w]))*)",
+                               txt)
         if num_letra:
-            mapa = {int(n): l.lower() for n, l in num_letra}
+            mapa = {int(n): re.findall(r"[a-h]", ls.lower()) for n, ls in num_letra}
             ok = 0
             for i, q in enumerate(qs):
                 item = getattr(q, "_item", "")
                 n = int(item) if item.isdigit() else i + 1
-                letra = mapa.get(n)
-                k = ord(letra) - 97 if letra else -1
-                if 0 <= k < len(q.options):
+                ks = [ord(l) - 97 for l in mapa.get(n, [])]
+                if ks and all(0 <= k < len(q.options) for k in ks):
                     for j, x in enumerate(q.options):
-                        x.is_correct = (j == k)
-                    q.moodle_type, q.ui_type = "multichoice_single", UI_LABEL["multichoice_single"]
+                        x.is_correct = j in ks
+                    tipo_q = "multichoice_multi" if len(ks) > 1 else "multichoice_single"
+                    q.moodle_type, q.ui_type = tipo_q, UI_LABEL[tipo_q]
                     q.import_notes = [x for x in q.import_notes if "correta" not in x.lower()]
                     ok += 1
                 else:
@@ -458,7 +577,12 @@ def _aplicar_chave(qs: List[Question], txt: str) -> bool:
                 rot, resp = item, por_rotulo.get(item)
             if resp is None:
                 continue
-            o = _corresponde(resp, q.options)
+            so_letra = re.fullmatch(r"\(?([a-hA-H])\)?\.?", resp.strip())
+            if so_letra:                   # chave só com a letra: "A", "b)"
+                k = ord(so_letra.group(1).lower()) - 97
+                o = q.options[k] if 0 <= k < len(q.options) else None
+            else:
+                o = _corresponde(resp, q.options)
             if o is None and pela_ordem and len(rot) == 1 and rot.isalpha():
                 k = ord(rot) - 97          # "b) pude" -> 2.ª opção
                 o = q.options[k] if 0 <= k < len(q.options) else None
@@ -474,19 +598,54 @@ def _aplicar_chave(qs: List[Question], txt: str) -> bool:
 
     q = qs[0]
     if tipo == "cloze":
-        linhas = [l.strip() for l in txt.split("\n") if l.strip()]
+        linhas = []
+        for l in [l.strip() for l in txt.split("\n") if l.strip()]:
+            # "2.Ele senta-se no jardim. 3.Eu divirto-me na festa." -> duas respostas (só com numeração seguida)
+            m = re.match(r"^(\d{1,2})\s*[\.\)]", l)
+            while m:
+                prox = re.search(r"\s(" + str(int(m.group(1)) + 1) + r")\s*[\.\)]\s*\S", l)
+                if not prox:
+                    break
+                linhas.append(l[:prox.start()].strip())
+                l = l[prox.start():].strip()
+                m = re.match(r"^(\d{1,2})\s*[\.\)]", l)
+            linhas.append(l)
         if len(linhas) > 1:
             respostas = linhas
         else:
             respostas = [a.strip() for a in re.split(r"[,;]", txt) if a.strip()]
-        respostas = [_limpa_prefixo(a) if re.match(r"^\(?[a-z0-9]{1,2}[\.\)\-]\s*", a) else a for a in respostas]
+        # rótulo "1.", "a)", "1 –" no início da resposta (o traço só depois de número: "ex-namorado" fica)
+        prefixo = re.compile(r"^\(?(?:[a-z0-9]{1,2}[\.\)]|\d{1,2}\s*[\-–—])\s*(?=\S)")
+        respostas = [prefixo.sub("", a).strip() for a in respostas]
         notas = [m.group(0).strip() for a in respostas for m in [re.search(r"\s*\([^)]*\)\s*$", a)] if m]
         respostas = [re.sub(r"\s*\([^)]*\)\s*$", "", a).strip() or a for a in respostas]
-        for b, a in zip(q.blanks, respostas):
+        # "sugestão: perto da" -> resposta "perto da", com aviso (o docente pode aceitar outras)
+        sugestao = re.compile(r"^(sugest[ãa]o|resposta poss[íi]vel|por exemplo|exemplo|ex\.)\s*:\s*", re.I)
+        sugeridas = [sugestao.sub("", a).strip() for a in respostas if sugestao.match(a)]
+        respostas = [sugestao.sub("", a).strip() or a for a in respostas]
+        # palavra que já está no texto antes da lacuna ("Já [ ]" + chave "já provaste")
+        antes = [re.findall(r"[^\W\d_][\w'-]*", p)[-1:] for p in q.prompt.split("[ ]")[:-1]]
+        repetidas = []
+        for i, (b, a) in enumerate(zip(q.blanks, respostas)):
             b.answers = [v.strip() for v in a.split("/") if v.strip()] or [a]
+            w = _norm(antes[i][0]) if i < len(antes) and antes[i] else ""
+            if w and _norm(b.answers[0]).startswith(w + " "):
+                resto = b.answers[0].split(None, 1)[1].strip()
+                b.answers = [resto] + b.answers
+                repetidas.append(f"«{a}» (L{i+1})")
+            # frase completa com ponto final: aceita-se também sem o ponto
+            for v in list(b.answers):
+                if v.endswith(".") and len(v.split()) > 1 and v[:-1].strip() not in b.answers:
+                    b.answers.append(v[:-1].strip())
         q.import_notes = [n for n in q.import_notes if "lacuna" not in n.lower()]
         if notas:
             q.import_notes.append("A chave tem observações do docente: " + " ".join(notas))
+        if sugeridas:
+            q.import_notes.append("A chave indica como sugestão: " + ", ".join(f"«{s}»" for s in sugeridas)
+                                  + " — confirme se aceita outras respostas.")
+        if repetidas:
+            q.import_notes.append("A chave repete a palavra que antecede a lacuna em " + ", ".join(repetidas)
+                                  + " — aceita-se a resposta com e sem essa palavra. Confirme.")
         if len(respostas) != len(q.blanks):
             q.import_notes.append(f"A chave tem {len(respostas)} resposta(s) para {len(q.blanks)} lacuna(s) — confirme.")
         return True
@@ -512,19 +671,36 @@ def _aplicar_chave(qs: List[Question], txt: str) -> bool:
         return True
 
     if tipo == "truefalse":
-        itens = _linhas_chave(txt)
-        correcoes = []
+        # uma afirmação por linha ("a) F: correção") ou várias na mesma linha ("1 – F, 2 – V")
+        pedacos = []
+        for l in [l.strip() for l in txt.split("\n") if l.strip()]:
+            pedacos += [p.strip() for p in
+                        re.split(r"(?:,\s*|\s+)(?=\(?(?:[a-zA-Z]|\d{1,2})\s*[\)\.\-–—]\s*[VFvf]\b)", l) if p.strip()]
+        itens = []
+        for p in pedacos:
+            m = re.match(r"^\(?([a-zA-Z]|\d{1,2})\s*[\)\.\-–—]\s*(.*)$", p)
+            if m and re.match(r"^[VFvf]\b", m.group(2)):
+                itens.append((m.group(1).lower(), m.group(2).strip()))
+            else:
+                itens.append(("", p))
+        rotulos = getattr(q, "_rotulos", [])
+        correcoes, aplicadas = [], 0
         for i, o in enumerate(q.options):
-            rot = chr(97 + i)
+            rot = (rotulos[i] if i < len(rotulos) else "") or chr(97 + i)
             linha = next((a for r, a in itens if r == rot), itens[i][1] if i < len(itens) else None)
             if not linha:
                 continue
             m = re.match(r"^\s*([VFvf])\b\s*:?\s*(.*)$", linha)
             if m:
                 o.is_correct = m.group(1).upper() == "V"
+                aplicadas += 1
                 if m.group(2).strip():
                     correcoes.append(f"{rot}) {m.group(2).strip()}")
+        if not aplicadas:
+            return False
         q.import_notes = [n for n in q.import_notes if "v/f" not in n.lower()]
+        if aplicadas < len(q.options):
+            q.import_notes.append(f"A chave só indica V/F para {aplicadas} de {len(q.options)} afirmações — confirme.")
         if correcoes:
             q.rubric = "Correções esperadas:\n" + "\n".join(correcoes)
         return True
@@ -575,6 +751,11 @@ def importar_docx(fonte, level: str = "A2", competence: str = "") -> Tuple[List[
                 fechar()
                 em_chave = True
                 continue
+            if IDENTIFICACAO.match(txt) and len(txt) < 120:
+                fechar()                     # o cabeçalho acabou: o que vem antes não é secção
+                ctx["section"], ctx["competence"] = "", competence
+                relatorio["ignorado"].append(f"Linha de identificação: «{txt[:60]}»")
+                continue
             if CABECALHO.match(txt):
                 relatorio["ignorado"].append(f"Linha de identificação: «{txt[:60]}»")
                 continue
@@ -585,11 +766,11 @@ def importar_docx(fonte, level: str = "A2", competence: str = "") -> Tuple[List[
                     ctx["level"] = relatorio["nivel_doc"] = m.group(1).upper()
                     continue
                 ctx["section"] = txt
-                comp = COMPETENCIA_POR_SECCAO.get(_norm(txt))
+                # "Compreensão da Escrita" = "Compreensão Escrita"
+                comp = COMPETENCIA_POR_SECCAO.get(re.sub(r"\b(da|do|de)\b\s*", "", _norm(txt)).strip())
                 ctx["competence"] = competence or comp or ""
                 continue
-            if (tipo_por_instrucao(txt) and not OPTION_LINE.match(txt) and not NUMBERED.match(txt)
-                    and not GAP_WORD.search(txt) and not _linha_de_opcoes(txt) and len(txt) < 300):
+            if _e_instrucao(obj, txt):
                 fechar()
                 bloco["instr"] = re.sub(r"^\s*[IVX]{1,4}\s*[\.\)]\s*", "", txt)
                 continue
@@ -604,18 +785,20 @@ def importar_docx(fonte, level: str = "A2", competence: str = "") -> Tuple[List[
     # Respostas da chave
     if tabelas_chave:
         chave = _ler_chave(tabelas_chave)
+        def resposta(secao, n):         # chave sem coluna de secção fica com secção ""
+            return chave.get((_norm(secao), n)) or chave.get(("", n))
         for secao, n_ex, qs in exercicios:
-            txt = chave.get((_norm(secao), n_ex))
+            txt = resposta(secao, n_ex)
             if txt and _aplicar_chave(qs, txt):
                 relatorio["chave"] += 1
-        sem = [f"{s} {_romano(n)}" for s, n, qs in exercicios if qs and (_norm(s), n) not in chave]
+        sem = [f"{s} {_romano(n)}" for s, n, qs in exercicios if qs and not resposta(s, n)]
         if sem:
             relatorio["ignorado"].append("Sem resposta na chave: " + ", ".join(sem))
     elif em_chave:
         relatorio["ignorado"].append("Secção 'Chave de respostas' sem tabela — respostas não lidas.")
 
     for q in perguntas:            # limpar atributos temporários
-        for a in ("_item", "_tab", "_sem_marca"):
+        for a in ("_item", "_tab", "_sem_marca", "_rotulos"):
             if hasattr(q, a):
                 delattr(q, a)
     relatorio["avisos"] = sum(1 for q in perguntas if q.import_notes)
