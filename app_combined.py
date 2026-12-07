@@ -1,6 +1,6 @@
 # app_combined.py
 # BabeliUM — Aplicação Unificada
-# Combina o Editor de Fichas (app.py) com o Importador & Painel de Triagem (app_v1.py)
+# Editor de Fichas + Importador Word / Moodle XML + Painel de Triagem, sobre um único "carrinho" de questões
 
 import streamlit as st
 import pandas as pd
@@ -23,12 +23,16 @@ except ImportError:
     docx = None
 
 try:
-    from models import TA, Question, ChoiceOption, Blank, MatchPair, new_id_default
-    from utils import new_id, count_gaps
-    from validators import validate_ficha, update_ficha_status
-    from export import build_moodle_xml_stub
+    from models import (TA, Question, ChoiceOption, Blank, MatchPair,
+                        IDIOMAS, NIVEIS, COMPETENCIAS, PENALIZACOES)
+    from utils import new_id, count_gaps, split_gaps
+    from validators import validate_ficha, validate_question, update_ficha_status
+    from export import build_moodle_xml
+    from docx_import import importar_docx, classificar_bloco, UI_LABEL as _UI_LABEL_IMP
+    from xml_import import parse_moodle_xml
 except ImportError as e:
-    st.error(f"Erro crítico: {e}. Verifique se models.py, utils.py, validators.py e export.py estão na pasta.")
+    st.error(f"Erro crítico: {e}. Verifique se models.py, utils.py, validators.py, export.py, "
+             f"docx_import.py e xml_import.py estão na pasta.")
     st.stop()
 
 
@@ -72,7 +76,7 @@ div[data-testid="stDataFrameResizable"] {
 
 
 # ══════════════════════════════════════════════════════════════════
-# CONSTANTES — EDITOR
+# CONSTANTES
 # ══════════════════════════════════════════════════════════════════
 UI_TYPES = {
     "Texto com lacunas (Escrever)": "cloze",
@@ -86,276 +90,121 @@ UI_TYPES = {
     "Texto de Apoio (Instrução)": "description"
 }
 
-# ══════════════════════════════════════════════════════════════════
-# CONSTANTES — IMPORTADOR / TRIAGEM
-# ══════════════════════════════════════════════════════════════════
-TIPO_ICONS = {
-    "Lacunas (Cloze)":      "📝",
-    "Lacunas (Escrita)":    "✍️",
-    "Associação":           "🔗",
-    "Ensaio (Texto Livre)": "📄",
-    "Escolha Múltipla":     "🔘",
-    "Desconhecido":         "❓",
+TYPE_ICON = {
+    "cloze": "📝", "cloze_mc": "📝", "multichoice_single": "🔘", "multichoice_multi": "☑️",
+    "truefalse": "⚖️", "matching": "🔗", "shortanswer": "✍️", "essay": "📄", "description": "📃",
 }
 
-NIVEL_OPTIONS  = ["A1", "A2", "B1", "B2", "C1", "C2"]
-TOPICO_OPTIONS = ["Tema 1", "Tema 2", "Tema 3", "Tema 4", "Tema 5", "Outro"]
-LINGUAS        = ["Português (PLE)", "Inglês"]
+# Tipos usados no Gerador IA (simulação)
+TIPOS_IA = ["Escolha Múltipla", "Lacunas (Cloze)", "Lacunas (Escrita)", "Associação", "Ensaio (Texto Livre)"]
+LINGUAS = ["Português (PLE)", "Inglês"]
+SEM_COMP = "—"
 
 # ══════════════════════════════════════════════════════════════════
 # GESTÃO DE ESTADO
 # ══════════════════════════════════════════════════════════════════
-
-# --- Módulo activo: "editor" ou "importador" ---
-if "modulo_ativo" not in st.session_state:
-    st.session_state.modulo_ativo = "editor"
-
-# --- Estado do Editor ---
-if "ta" not in st.session_state:
-    st.session_state.ta = TA(ta_id=new_id("ta"))
-if "active_view" not in st.session_state:
-    st.session_state.active_view = "Dashboard"
-if "active_qid" not in st.session_state:
-    st.session_state.active_qid = None
-
-# --- Estado do Importador ---
-defaults_imp = {
-    "imp_view":        "Dashboard",
-    "view_details_id": None,
-    "perguntas_df":    pd.DataFrame(),
-    "nivel_global":    "A2",
-    "curso_global":    "PLE",
+defaults = {
+    "view": "Dashboard",
+    "return_view": "Dashboard",
+    "active_qid": None,
+    "triagem_ver": 0,
+    "imp_report": None,
 }
-for k, v in defaults_imp.items():
+for k, v in defaults.items():
     if k not in st.session_state:
         st.session_state[k] = v
+if "ta" not in st.session_state:
+    st.session_state.ta = TA(ta_id=new_id("ta"))
 
 ta = st.session_state.ta
 
 
 # ══════════════════════════════════════════════════════════════════
-# HELPERS — EDITOR
+# HELPERS
 # ══════════════════════════════════════════════════════════════════
+def go(view: str):
+    st.session_state.view = view
+    st.rerun()
+
 def get_question_by_id(qid):
     for q in ta.questions:
         if q.qid == qid:
             return q
     return None
 
+def index_of(qid) -> int:
+    for i, q in enumerate(ta.questions):
+        if q.qid == qid:
+            return i
+    return -1
+
 def delete_question(idx):
     ta.questions.pop(idx)
 
+def move_question(idx, direction):
+    j = idx + direction
+    if 0 <= j < len(ta.questions):
+        ta.questions[idx], ta.questions[j] = ta.questions[j], ta.questions[idx]
 
-# ══════════════════════════════════════════════════════════════════
-# HELPERS — IMPORTADOR
-# ══════════════════════════════════════════════════════════════════
-def obter_proximo_id() -> int:
-    df = st.session_state.perguntas_df
-    if df.empty or "ID" not in df.columns:
-        return 1
-    try:
-        nums = df["ID"].str.replace("Q", "", regex=False).astype(int)
-        return int(nums.max()) + 1
-    except (ValueError, AttributeError):
-        return len(df) + 1
+def duplicate_question(idx):
+    novo = copy.deepcopy(ta.questions[idx])
+    novo.qid = new_id("q")
+    novo.title = (novo.title + " (cópia)").strip() if novo.title else ""
+    for b in novo.blanks: b.bid = new_id("b")
+    for o in novo.options: o.oid = new_id("o")
+    for p in novo.pairs: p.pid = new_id("p")
+    ta.questions.insert(idx + 1, novo)
 
+def open_editor(qid, return_view):
+    st.session_state.pop("draft_q", None)
+    st.session_state.active_qid = qid
+    st.session_state.return_view = return_view
+    go("Editor")
 
-# ══════════════════════════════════════════════════════════════════
-# PARSER ESTRUTURAL WORD
-# ══════════════════════════════════════════════════════════════════
-def _bold_text(paragraph) -> str:
-    return " ".join(r.text.strip() for r in paragraph.runs if r.bold and r.text.strip())
+def nova_questao(tipo_ui="Escolha múltipla (1 correta)", base=None) -> Question:
+    mt = UI_TYPES[tipo_ui]
+    q = Question(qid=new_id("q"), ui_type=tipo_ui, moodle_type=mt, prompt="")
+    q.meta.difficulty = ta.default_level
+    if base is not None:
+        q.section = base.section
+        q.meta = copy.deepcopy(base.meta)
+    reset_campos_tipo(q)
+    return q
 
-def _iter_block_items(doc):
-    import docx.text.paragraph as _para
-    import docx.table as _tbl
-    for child in doc.element.body:
-        tag = child.tag.split('}')[-1]
-        if tag == 'p':
-            yield ('paragraph', _para.Paragraph(child, doc))
-        elif tag == 'tbl':
-            yield ('table', _tbl.Table(child, doc))
+def reset_campos_tipo(q: Question):
+    mt = q.moodle_type
+    if mt == "truefalse":
+        q.options = [ChoiceOption(new_id("o"), "", True)]
+    elif mt.startswith("multichoice"):
+        if len([o for o in q.options if o.text.strip()]) < 2:
+            q.options = [ChoiceOption(new_id("o"), ""), ChoiceOption(new_id("o"), "")]
+        if mt == "multichoice_single":
+            primeira = True
+            for o in q.options:
+                if o.is_correct and primeira:
+                    primeira = False
+                else:
+                    o.is_correct = False
+    elif mt == "matching" and not q.pairs:
+        q.pairs = [MatchPair(new_id("p"), "", ""), MatchPair(new_id("p"), "", "")]
+    elif mt == "shortanswer" and not q.accepted_answers:
+        q.accepted_answers = [""]
 
-def _extrair_pares_tabela(table) -> list:
-    pares = []
-    for i, row in enumerate(table.rows):
-        cells = [c.text.strip() for c in row.cells]
-        if not cells or not cells[0]:
-            continue
-        if i == 0 and any(h in cells[0].lower() for h in ["coluna", "column"]):
-            continue
-        if len(cells) >= 2:
-            esq_raw = cells[0]
-            dir_raw = cells[1] if len(cells) > 1 else ""
-            esq_linhas = [l.strip() for l in esq_raw.split("\n") if l.strip()]
-            dir_linhas = [l.strip() for l in dir_raw.split("\n") if l.strip()]
-            if len(esq_linhas) > 1 or len(dir_linhas) > 1:
-                esq_limpa = [re.sub(r'^[A-Za-z0-9]+[.)]\s*', '', l).strip() for l in esq_linhas]
-                dir_limpa = [re.sub(r'^[A-Za-z0-9]+[.)]\s*', '', l).strip() for l in dir_linhas]
-                for j, esq in enumerate(esq_limpa):
-                    if esq:
-                        pares.append({"esquerda": esq, "direita": dir_limpa[j] if j < len(dir_limpa) else ""})
-                return pares
-            esq  = re.sub(r'^[A-Za-z0-9]+[.)]\s*', '', esq_raw).strip()
-            dir_ = re.sub(r'^[A-Za-z0-9]+[.)]\s*', '', dir_raw).strip()
-            if esq:
-                pares.append({"esquerda": esq, "direita": dir_})
-    return pares
+def sync_blanks(q: Question):
+    n = count_gaps(q.prompt)
+    while len(q.blanks) < n:
+        q.blanks.append(Blank(new_id("b"), f"L{len(q.blanks)+1}", [""], []))
+    q.blanks = q.blanks[:n]
 
-def _normalizar_marcador_correto(paragraph) -> str:
-    _MARCADORES = {"✓", "✔", "☑"}
-    partes = []
-    for run in paragraph.runs:
-        texto_run = run.text
-        for m in _MARCADORES:
-            texto_run = texto_run.replace(m, "*")
-        partes.append(texto_run)
-    return "".join(partes).strip()
+def n_erros(q: Question) -> int:
+    return sum(1 for i in validate_question(q, "") if i.level == "ERRO")
 
-def _detetar_tipo(texto_bold: str, texto: str) -> str:
-    t = (texto_bold + " " + texto).lower()
-    if any(k in t for k in ["selecione a opção", "escolha a opção mais adequada", "selecione a opção correta"]):
-        return "Escolha Múltipla"
-    if any(k in t for k in ["complete o texto", "complete as frases com palavras"]):
-        return "Lacunas (Escrita)"
-    if any(k in t for k in ["complete as frases da coluna", "faça corresponder", "associe"]):
-        return "Associação"
-    if any(k in t for k in ["identifique e corrija", "identifique os erros"]):
-        return "Ensaio (Texto Livre)"
-    return "Desconhecido"
+def split_sc(s: str):
+    return [x.strip() for x in (s or "").split(";") if x.strip()]
 
-_MARCADORES_INSTRUCAO = [
-    "instrução:", "apague este bloco", "[[", "⚙", "[exemplo", "[template",
-    "guia rápido", "🚀", "🔵", "🟡", "🟢", "📝",
-]
-
-def _tabela_e_instrucao(table) -> bool:
-    texto = " ".join(
-        c.text.strip().lower()
-        for row in table.rows
-        for c in row.cells
-    )
-    return any(m in texto for m in _MARCADORES_INSTRUCAO)
-
-def _e_titulo_seccao(bold: str, txt: str) -> bool:
-    if not bold or txt != bold:
-        return False
-    if len(txt) > 50:
-        return False
-    if any(c.isdigit() for c in txt):
-        return False
-    if re.match(r'^[IVX]+\.', txt.strip()):
-        return False
-    return True
-
-def extrair_perguntas_docx(uploaded_file, start_id: int = 1) -> pd.DataFrame:
-    doc = docx.Document(uploaded_file)
-    perguntas = []
-    contador = start_id
-    estado, buffer_enunciado, buffer_pares, secao_atual = None, "", [], ""
-
-    def guardar():
-        nonlocal contador, buffer_enunciado, buffer_pares, estado
-        if not estado:
-            return
-        enunciado = buffer_enunciado.strip()
-        if not enunciado and not buffer_pares:
-            return
-
-        # INTERCEÇÃO INTELIGENTE: Se for Escolha Múltipla com subperguntas numeradas
-        if estado == "Escolha Múltipla" or (estado == "Lacunas (Cloze)" and re.search(r'\d+\.\s*.*?_______.*?\n\s*a\)', enunciado, re.IGNORECASE)):
-            padrao_bloco = re.compile(
-                r'(\d+)\.\s*(.*?_______.*?)\s*((?:[a-d]\).*?\n?)+)(?=\n\d+\.|\Z)', 
-                re.DOTALL | re.IGNORECASE
-            )
-            blocos_questoes = padrao_bloco.findall(enunciado)
-            
-            if blocos_questoes:
-                for num, sub_enunciado, bloco_opcoes in blocos_questoes:
-                    opcoes = re.findall(r'([a-d])\)\s*(.*?)(?=\s*[a-d]\)|\Z)', bloco_opcoes, re.DOTALL)
-                    opcoes_dict = {a.lower().strip(): t.strip() for a, t in opcoes}
-                    
-                    resposta_correta = "a"
-                    for alinea, texto_opt in opcoes_dict.items():
-                        if "*" in texto_opt:
-                            opcoes_dict[alinea] = texto_opt.replace("*", "").strip()
-                            resposta_correta = alinea
-                    
-                    perguntas.append({
-                        "Exportar": True,
-                        "ID":       f"Q{contador:02d}",
-                        "Secção":   secao_atual if secao_atual else "Escolha Múltipla",
-                        "Enunciado": f"{sub_enunciado.strip()}",
-                        "Pares":    [],
-                        "Tipo":     "Escolha Múltipla",
-                        "Nível":    st.session_state.nivel_global,
-                        "Tópico":   "Tema 1",
-                        "choice_a":  opcoes_dict.get("a", ""),
-                        "choice_b":  opcoes_dict.get("b", ""),
-                        "choice_c":  opcoes_dict.get("c", ""),
-                        "choice_d":  opcoes_dict.get("d", ""),
-                        "answer":    resposta_correta
-                    })
-                    contador += 1
-                buffer_enunciado, buffer_pares = "", []
-                return
-
-        # Comportamento padrão para os restantes tipos de perguntas
-        perguntas.append({
-            "Exportar": True,
-            "ID":       f"Q{contador:02d}",
-            "Secção":   secao_atual,
-            "Enunciado": enunciado,
-            "Pares":    copy.deepcopy(buffer_pares),
-            "Tipo":     estado,
-            "Nível":    st.session_state.nivel_global,
-            "Tópico":   "Tema 1",
-            "choice_a": "", "choice_b": "", "choice_c": "", "choice_d": "", "answer": ""
-        })
-        contador += 1
-        buffer_enunciado, buffer_pares = "", []
-
-    for kind, obj in _iter_block_items(doc):
-        if kind == 'paragraph':
-            txt = _normalizar_marcador_correto(obj)
-            if not txt:
-                continue
-            if "chave de respostas" in txt.lower():
-                guardar()
-                break
-            bold = _bold_text(obj)
-            if _e_titulo_seccao(bold, txt):
-                guardar()
-                estado = None
-                secao_atual = txt
-                continue
-            tipo_det = _detetar_tipo(bold, txt)
-            if tipo_det != "Desconhecido":
-                primeira_linha_buffer = buffer_enunciado.strip().split("\n")[0].strip().lower()
-                if txt.strip().lower() == primeira_linha_buffer:
-                    continue
-                guardar()
-                estado = tipo_det
-                buffer_enunciado = txt + "\n"
-            elif estado:
-                buffer_enunciado += txt + "\n"
-        elif kind == 'table':
-            if _tabela_e_instrucao(obj):
-                continue
-            if estado == "Associação" or estado is None:
-                if estado != "Associação":
-                    guardar()
-                    estado = "Associação"
-                    buffer_enunciado = f"(Tabela de associação — {secao_atual})\n"
-                buffer_pares.extend(_extrair_pares_tabela(obj))
-            elif estado:
-                for row in obj.rows:
-                    linha_tab = " | ".join(c.text.strip() for c in row.cells if c.text.strip())
-                    if linha_tab:
-                        buffer_enunciado += linha_tab + "\n"
-
-    guardar()
-    return pd.DataFrame(perguntas) if perguntas else pd.DataFrame()
+def nome_ficheiro(s: str) -> str:
+    s = re.sub(r"[^\w\- ]+", "", s or "ficha", flags=re.UNICODE).strip().replace(" ", "_")
+    return s or "ficha"
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -413,11 +262,11 @@ def obter_exemplo_ia(lingua, nivel, topico, tipo_pergunta):
 
 
 # ══════════════════════════════════════════════════════════════════
-# SIDEBAR UNIFICADA
+# SIDEBAR
 # ══════════════════════════════════════════════════════════════════
 with st.sidebar:
     pasta_atual = os.path.dirname(os.path.abspath(__file__))
-    cam_uminho  = os.path.join(pasta_atual, "img", "Logo_uminho.png")
+    cam_uminho  = os.path.join(pasta_atual, "img", "Logo_Uminho.png")
     cam_babel   = os.path.join(pasta_atual, "img", "Logo_babeliUM.jpg")
 
     if os.path.exists(cam_uminho):
@@ -435,182 +284,198 @@ with st.sidebar:
 
     st.markdown("---")
 
-    # Função inteligente para navegar sem esconder botões
-    def _nav_global(label, view, module):
-        is_active = (st.session_state.modulo_ativo == module) and (
-            (module == "editor" and st.session_state.active_view == view) or 
-            (module == "importador" and st.session_state.imp_view == view)
-        )
-        tipo = "primary" if is_active else "secondary"
-        
-        if st.button(label, type=tipo, use_container_width=True):
-            st.session_state.modulo_ativo = module
-            if module == "editor": st.session_state.active_view = view
-            else: st.session_state.imp_view = view
-            st.rerun()
+    def _nav(label, view):
+        ativo = st.session_state.view == view or (view == "Dashboard" and st.session_state.view == "Editor"
+                                                    and st.session_state.return_view == "Dashboard")
+        if st.button(label, type="primary" if ativo else "secondary", width="stretch"):
+            st.session_state.pop("draft_q", None)
+            go(view)
 
     st.markdown("**1. CRIAR & IMPORTAR**")
-    _nav_global("📝 Criar Ficha Manual", "Dashboard", "editor")
-    _nav_global("📥 Importar Word", "Importar_Word", "importador")
-    _nav_global("✨ Gerador IA", "Gerador_IA", "importador")
+    _nav("📝 Criar Ficha Manual", "Dashboard")
+    _nav("📥 Importar Word / Retomar XML", "Importar")
+    _nav("✨ Gerador IA", "Gerador_IA")
 
     st.markdown("---")
     st.markdown("**2. GESTÃO & EXPORTAÇÃO**")
-    _nav_global("🛒 Painel de Triagem", "Dashboard", "importador")
-    _nav_global("📦 Exportar Moodle XML", "Exportar", "editor")
+    _nav("🛒 Painel de Triagem", "Triagem")
+    _nav("📦 Exportar Moodle XML", "Exportar")
 
     st.markdown("**3. FERRAMENTAS ADMIN**")
-    _nav_global("🔄 Conversor PEAKIT", "Conversor_CSV", "importador")
+    _nav("🔄 Conversor PEAKIT", "Conversor_CSV")
 
     st.markdown("---")
-    st.markdown("⚡ *Métricas Ficha Manual*")
+    st.markdown("⚡ *Métricas da Ficha*")
+    sel = [q for q in ta.questions if q.export]
     c1, c2 = st.columns(2)
-    c1.metric("Questões", len(ta.questions))
-    pts = sum(q.meta.points for q in ta.questions if q.meta.points)
+    c1.metric("Questões", f"{len(sel)}/{len(ta.questions)}", help="Selecionadas para exportar / total")
+    pts = sum(q.meta.points for q in sel if q.moodle_type != "description" and q.meta.points)
     c2.metric("Pontos", f"{pts:g}")
+
+
+# ══════════════════════════════════════════════════════════════════
+# FICHA — DADOS GERAIS
+# ══════════════════════════════════════════════════════════════════
+def render_ficha_header():
+    with st.container(border=True):
+        c1, c2, c3, c4 = st.columns([3, 2, 1.2, 1.8])
+        ta.ta_name = c1.text_input("Nome da Ficha", value=ta.ta_name, placeholder="Ex: Ficha 1")
+        ta.language = c2.selectbox("Idioma", IDIOMAS,
+                                   index=IDIOMAS.index(ta.language) if ta.language in IDIOMAS else 0)
+        ta.default_level = c3.selectbox("Nível", NIVEIS,
+                                        index=NIVEIS.index(ta.default_level) if ta.default_level in NIVEIS else 1,
+                                        help="Nível QECR atribuído às novas questões.")
+        labels = list(PENALIZACOES.keys())
+        atual = next((k for k, v in PENALIZACOES.items() if abs(v - ta.penalty) < 1e-4), "33,3%")
+        escolha = c4.selectbox("Penalização por tentativa", labels, index=labels.index(atual),
+                               help="Percentagem descontada por cada tentativa errada. "
+                                    "Só se aplica nos testes Moodle em modo 'Interativo com várias tentativas' "
+                                    "ou 'Adaptativo'.")
+        ta.penalty = PENALIZACOES[escolha]
+
 
 # ══════════════════════════════════════════════════════════════════
 # MÓDULO EDITOR — VIEWS
 # ══════════════════════════════════════════════════════════════════
-
 def render_editor_dashboard():
     st.title("Painel de Edição")
+    render_ficha_header()
 
-    with st.container(border=True):
-        c1, c2, c3 = st.columns([3, 2, 2])
-        ta.ta_name = c1.text_input("Nome da Ficha", value=ta.ta_name, placeholder="Ex: Ficha 1")
-        ta.course  = c2.text_input("Curso / Nível", value=ta.course, placeholder="Ex: PLE A2")
-        with c3:
-            st.write("")
-            st.write("")
-            if st.button("➕ Nova Questão", type="primary", use_container_width=True):
-                st.session_state.active_qid  = None
-                st.session_state.active_view = "Editor"
-                st.rerun()
-
-    st.write("")
+    c_a, c_b = st.columns([3, 1])
+    with c_b:
+        if st.button("➕ Nova Questão", type="primary", width="stretch"):
+            open_editor(None, "Dashboard")
 
     if not ta.questions:
         with st.container(border=True):
             st.write("")
             col_center = st.columns([1, 2, 1])[1]
             with col_center:
-                st.markdown("<div style='text-align: center; color: #888;'><h3>A ficha está vazia</h3><p>Adicione a sua primeira questão acima.</p></div>", unsafe_allow_html=True)
+                st.markdown("<div style='text-align: center; color: #888;'><h3>A ficha está vazia</h3><p>Adicione a sua primeira questão acima, importe um Word ou retome um ficheiro Moodle XML.</p></div>", unsafe_allow_html=True)
             st.write("")
-    else:
-        c_tot, c_view = st.columns([4, 1.5])
-        c_tot.subheader(f"Questões ({len(ta.questions)})")
-        view_mode = c_view.radio("Ver como:", ["Lista Compacta", "Cartões"], horizontal=True, label_visibility="collapsed")
-        st.divider()
+        return
 
-        for idx, q in enumerate(ta.questions):
-            icon = "❓"
-            if "cloze" in q.moodle_type:      icon = "📝"
-            elif "multichoice" in q.moodle_type: icon = "🔘"
-            elif "truefalse" in q.moodle_type:   icon = "⚖️"
-            elif "matching" in q.moodle_type:    icon = "🔗"
+    c_tot, c_view = st.columns([4, 1.5])
+    c_tot.subheader(f"Questões ({len(ta.questions)})")
+    view_mode = c_view.radio("Ver como:", ["Lista Compacta", "Cartões"], horizontal=True, label_visibility="collapsed")
+    st.divider()
 
-            titulo = q.title if q.title else f"Questão {idx+1}"
+    total = len(ta.questions)
+    for idx, q in enumerate(ta.questions):
+        icon = TYPE_ICON.get(q.moodle_type, "❓")
+        titulo = q.title if q.title else f"Questão {idx+1}"
+        erros = n_erros(q)
+        badges = (" ⚠️" if erros or q.import_notes else "") + ("" if q.export else " 🚫")
+        pts_txt = "" if q.moodle_type == "description" else f"  |  {q.meta.points:g} pts"
 
-            if view_mode == "Lista Compacta":
-                with st.expander(f"{idx+1}. {icon} {titulo}  |  {q.meta.points} pts"):
-                    c_info, c_acts = st.columns([5, 1])
-                    with c_info:
-                        st.caption(f"{q.ui_type} | {q.section}")
-                        st.markdown(f"_{q.prompt[:100]}..._")
-                    with c_acts:
-                        if st.button("✏️", key=f"le_{q.qid}"):
-                            st.session_state.active_qid  = q.qid
-                            st.session_state.active_view = "Editor"
-                            st.rerun()
-                        if st.button("🗑️", key=f"ld_{q.qid}"):
-                            delete_question(idx)
-                            st.rerun()
-            else:
-                with st.container(border=True):
-                    c_head, c_body, c_acts = st.columns([0.5, 4.5, 1])
-                    c_head.markdown(f"### {idx+1}")
-                    with c_body:
-                        st.markdown(f"**{titulo}** ({q.meta.points} pts)")
-                        st.caption(q.ui_type)
-                        st.markdown(q.prompt)
-                    with c_acts:
-                        if st.button("✏️ Editar", key=f"ce_{q.qid}", use_container_width=True):
-                            st.session_state.active_qid  = q.qid
-                            st.session_state.active_view = "Editor"
-                            st.rerun()
-                        if st.button("🗑️ Apagar", key=f"cd_{q.qid}", use_container_width=True):
-                            delete_question(idx)
-                            st.rerun()
+        def acoes(container, compact):
+            cols = container.columns(5) if compact else [container] * 5
+            if idx > 0 and cols[0].button("⬆️", key=f"up_{q.qid}", help="Subir", width="stretch"):
+                move_question(idx, -1); st.rerun()
+            if idx < total - 1 and cols[1].button("⬇️", key=f"dw_{q.qid}", help="Descer", width="stretch"):
+                move_question(idx, 1); st.rerun()
+            if cols[2].button("⧉", key=f"dup_{q.qid}", help="Duplicar", width="stretch"):
+                duplicate_question(idx); st.rerun()
+            if cols[3].button("✏️", key=f"ed_{q.qid}", help="Editar", width="stretch"):
+                open_editor(q.qid, "Dashboard")
+            if cols[4].button("🗑️", key=f"del_{q.qid}", help="Apagar", width="stretch"):
+                delete_question(idx); st.rerun()
+
+        if view_mode == "Lista Compacta":
+            with st.expander(f"{idx+1}. {icon} {titulo}{pts_txt}{badges}"):
+                c_info, c_acts = st.columns([3, 2])
+                with c_info:
+                    st.caption(f"{q.ui_type} | {q.section} | {q.meta.difficulty} {('· ' + q.meta.competence) if q.meta.competence else ''}")
+                    st.markdown(f"_{q.prompt[:100]}{'…' if len(q.prompt) > 100 else ''}_")
+                    if not q.export:
+                        st.caption("🚫 Não será exportada (ver Painel de Triagem)")
+                acoes(c_acts, True)
+        else:
+            with st.container(border=True):
+                c_head, c_body, c_acts = st.columns([0.5, 4.5, 1])
+                c_head.markdown(f"### {idx+1}")
+                with c_body:
+                    st.markdown(f"**{titulo}**{pts_txt.replace('  |  ', ' (') + ')' if pts_txt else ''}{badges}")
+                    st.caption(f"{q.ui_type} | {q.meta.difficulty} {('· ' + q.meta.competence) if q.meta.competence else ''}")
+                    st.markdown(q.prompt.replace("\n", "  \n"))
+                with c_acts:
+                    acoes(c_acts, False)
 
     st.markdown("---")
-    st.markdown("### 📦 Finalizar Ficha Manual")
+    st.markdown("### 📦 Finalizar Ficha")
     if st.button("🚀 Validar e Exportar para Moodle XML", type="primary"):
-        st.session_state.modulo_ativo = "editor"
-        st.session_state.active_view = "Exportar"
-        st.rerun()
+        st.session_state.return_view = "Dashboard"
+        go("Exportar")
+
 
 def render_editor_questao():
     if "draft_q" not in st.session_state:
-        if st.session_state.active_qid:
-            original = get_question_by_id(st.session_state.active_qid)
+        original = get_question_by_id(st.session_state.active_qid) if st.session_state.active_qid else None
+        if original is not None:
             st.session_state.draft_q = copy.deepcopy(original)
         else:
-            st.session_state.draft_q = Question(
-                qid=new_id("q"),
-                ui_type="Escolha múltipla (1 correta)",
-                moodle_type="multichoice_single",
-                prompt=""
-            )
+            st.session_state.active_qid = None
+            st.session_state.draft_q = nova_questao()
     q = st.session_state.draft_q
+    voltar_para = st.session_state.return_view
 
     c_back, c_tit = st.columns([1, 6])
     if c_back.button("🔙 Voltar"):
         del st.session_state.draft_q
-        st.session_state.active_view = "Dashboard"
-        st.rerun()
-    c_tit.subheader("✏️ Editor de Questão")
+        go(voltar_para)
+    pos = index_of(st.session_state.active_qid) if st.session_state.active_qid else -1
+    c_tit.subheader("✏️ Editor de Questão" + (f" — {pos+1} de {len(ta.questions)}" if pos >= 0 else " — nova"))
+
+    if q.import_notes:
+        st.warning("**Notas da importação** (desaparecem quando guardar):\n\n" + "\n".join(f"- {n}" for n in q.import_notes))
 
     with st.container(border=True):
         c1, c2, c3 = st.columns([2, 1, 1])
         new_type = c1.selectbox(
             "Tipo", list(UI_TYPES.keys()),
-            index=list(UI_TYPES.keys()).index(q.ui_type) if q.ui_type in UI_TYPES else 0
+            index=list(UI_TYPES.keys()).index(q.ui_type) if q.ui_type in UI_TYPES else 0,
+            key=f"tipo_{q.qid}"
         )
         if new_type != q.ui_type:
-            q.ui_type    = new_type
+            q.ui_type = new_type
             q.moodle_type = UI_TYPES[new_type]
-            if q.moodle_type == "truefalse":
-                q.options = [ChoiceOption(new_id("o"), "Verdadeiro", True), ChoiceOption(new_id("o"), "Falso", False)]
-            elif "multichoice" in q.moodle_type:
-                q.options = [ChoiceOption(new_id("o"), ""), ChoiceOption(new_id("o"), "")]
-            elif q.moodle_type == "shortanswer":
-                q.options = [ChoiceOption(new_id("o"), "", True)]
+            reset_campos_tipo(q)
             st.rerun()
 
         if q.moodle_type == "description":
-            c2.text_input("Pontos", "0.0", disabled=True)
+            c2.text_input("Pontos", "0", disabled=True)
         else:
             q.meta.points = c2.number_input(
-                "Pontos", value=float(q.meta.points),
+                "Pontos", value=float(q.meta.points) if q.meta.points and q.meta.points > 0 else 1.0,
                 min_value=0.1, step=0.5, key=f"pts_{q.qid}"
             )
-        q.title = c3.text_input("Título Interno", q.title)
+        q.title = c3.text_input("Título Interno", q.title, key=f"tit_{q.qid}")
+
+        c4, c5, c6 = st.columns([1, 1, 2])
+        q.meta.difficulty = c4.selectbox("Nível QECR", NIVEIS,
+                                         index=NIVEIS.index(q.meta.difficulty) if q.meta.difficulty in NIVEIS else 1,
+                                         key=f"niv_{q.qid}")
+        comp_opts = [SEM_COMP] + COMPETENCIAS
+        comp = c5.selectbox("Competência", comp_opts,
+                            index=comp_opts.index(q.meta.competence) if q.meta.competence in comp_opts else 0,
+                            key=f"comp_{q.qid}")
+        q.meta.competence = "" if comp == SEM_COMP else comp
+        q.export = c6.toggle("Incluir na exportação", value=q.export, key=f"exp_{q.qid}")
 
     mt = q.moodle_type
     st.markdown("##### 1. Enunciado")
 
     if mt in ["cloze", "cloze_mc"]:
         cb, ch = st.columns([1, 3])
-        if cb.button("➕ Inserir [ ]", help="Adiciona uma lacuna ao texto", use_container_width=True):
+        if cb.button("➕ Inserir [ ]", help="Adiciona uma lacuna ao texto", width="stretch"):
             q.prompt += " [ ] "
             st.session_state[f"prompt_{q.qid}"] = q.prompt
             st.rerun()
         with ch.expander("💡 Como funciona este tipo de pergunta?"):
             if mt == "cloze":
-                st.markdown("**Lacunas de Escrever (Teclado)**\nO aluno terá de escrever a palavra no espaço vazio.\n\n**Exemplo:**\n> Ontem, eu [ ] (ir) ao cinema.\n\n*Nas 'Respostas' em baixo, indique apenas a palavra correta (ex: fui).*")
+                st.markdown("**Lacunas de Escrever (Teclado)**\nO aluno terá de escrever a palavra no espaço vazio.\n\n**Exemplo:**\n> Ontem, eu [ ] (ir) ao cinema.\n\n*Nas 'Respostas' em baixo, indique a palavra correta (ex: fui). Se houver outras formas corretas, escreva-as em 'Variantes aceites', separadas por ponto e vírgula.*")
                 st.info("⚠️ Se quer dar opções aos alunos (ex: a, b, c), mude o Tipo de Pergunta para **Escolha Múltipla** ou **Lacunas (Menu)**.")
-            elif mt == "cloze_mc":
+            else:
                 st.markdown("**Lacunas de Menu (Dropdown)**\nO aluno clica no espaço vazio e abre-se uma lista de opções.\n\n**Exemplo:**\n> O céu é [ ] e a erva é verde.\n\n*Nas 'Respostas' em baixo, coloque a opção correta (ex: azul) e as erradas separadas por ponto e vírgula (ex: vermelho; amarelo).*")
                 st.info("⚠️ Se prefere o formato clássico de teste com as alíneas listadas debaixo do texto, mude o Tipo de Pergunta no topo para **Escolha Múltipla**.")
 
@@ -626,81 +491,101 @@ def render_editor_questao():
         if n == 0:
             st.warning("⚠️ Insira `[ ]` no texto.")
         else:
-            while len(q.blanks) < n:
-                q.blanks.append(Blank(new_id("b"), f"L{len(q.blanks)+1}", [""], []))
-            q.blanks = q.blanks[:n]
+            sync_blanks(q)
+            if mt == "cloze":
+                cs = st.toggle("Distinguir maiúsculas/minúsculas", value=any(b.case_sensitive for b in q.blanks),
+                               key=f"case_{q.qid}")
+                for b in q.blanks:
+                    b.case_sensitive = cs
+            else:
+                q.shuffle_options = st.toggle("Baralhar as opções de cada menu", value=q.shuffle_options,
+                                              key=f"shuf_{q.qid}")
             cols = st.columns(2 if mt == "cloze_mc" else 3)
             for i, b in enumerate(q.blanks):
                 with cols[i % len(cols)]:
                     with st.container(border=True):
                         st.markdown(f"**Lacuna {i+1}**")
-                        b.answers[0] = st.text_input("Correta", b.answers[0], key=f"a_{b.bid}")
-                        if mt == "cloze_mc":
+                        principal = st.text_input("Correta", b.answers[0] if b.answers else "", key=f"a_{b.bid}")
+                        if mt == "cloze":
+                            var = st.text_input("Variantes aceites (sep. ;)", "; ".join(b.answers[1:]),
+                                                key=f"v_{b.bid}", placeholder="Ex: Fui; fui eu")
+                            b.answers = [principal] + [v for v in split_sc(var) if v != principal]
+                        else:
+                            b.answers = [principal]
                             ds = st.text_input("Erradas (sep. ;)", "; ".join(b.distractors), key=f"d_{b.bid}")
-                            b.distractors = [x.strip() for x in ds.split(";") if x.strip()]
+                            b.distractors = split_sc(ds)
 
     elif mt.startswith("multichoice"):
+        q.shuffle_options = st.toggle("Baralhar as opções no Moodle", value=q.shuffle_options, key=f"shuf_{q.qid}")
         for i, o in enumerate(q.options):
             c1, c2, c3 = st.columns([0.5, 4, 1])
             if c1.button("🗑️", key=f"del_{o.oid}"):
                 q.options.pop(i); st.rerun()
             o.text = c2.text_input(f"Op {i+1}", o.text, label_visibility="collapsed", key=f"txt_{o.oid}")
-            chk = c3.checkbox("Correta", o.is_correct, key=f"chk_{o.oid}")
-            if mt == "multichoice_single":
-                if chk and not o.is_correct:
-                    o.is_correct = True
-                    for other in q.options:
-                        if other.oid != o.oid: other.is_correct = False
-                    st.rerun()
-                elif not chk:
-                    o.is_correct = False
-            else:
-                o.is_correct = chk
+            o.is_correct = c3.checkbox(
+                "Correta", o.is_correct, key=f"chk_{o.oid}",
+                on_change=_so_uma_correta if mt == "multichoice_single" else None, args=(q, o.oid))
         if st.button("➕ Opção"):
             q.options.append(ChoiceOption(new_id("o"), "")); st.rerun()
+        if mt == "multichoice_multi":
+            st.caption("ℹ️ As opções erradas descontam pontos: um aluno que marque todas as opções não obtém a cotação total.")
 
     elif mt == "truefalse":
-        q.tf_require_correction = st.toggle("Pedir correção?", q.tf_require_correction)
+        c_t1, c_t2 = st.columns(2)
+        q.tf_require_correction = c_t1.toggle("Pedir correção?", q.tf_require_correction, key=f"corr_{q.qid}")
+        q.shuffle_options = c_t2.toggle("Baralhar as afirmações", q.shuffle_options, key=f"shuf_{q.qid}",
+                                        help="Aplica-se quando há mais de uma afirmação.")
         for i, o in enumerate(q.options):
             with st.container(border=True):
                 c1, c2, c3 = st.columns([0.5, 4, 2])
                 if c1.button("🗑️", key=f"dvf_{o.oid}"):
                     q.options.pop(i); st.rerun()
-                o.text = c2.text_input("Frase", o.text, label_visibility="collapsed", key=f"tvf_{o.oid}")
+                o.text = c2.text_input("Frase", o.text, label_visibility="collapsed", key=f"tvf_{o.oid}",
+                                       placeholder="Escreva a afirmação")
                 sel = c3.radio("R", ["V", "F"], 0 if o.is_correct else 1, horizontal=True, label_visibility="collapsed", key=f"rvf_{o.oid}")
                 o.is_correct = (sel == "V")
         if st.button("➕ Frase"):
             q.options.append(ChoiceOption(new_id("o"), "", True)); st.rerun()
 
     elif mt == "matching":
+        q.shuffle_options = st.toggle("Baralhar as respostas no Moodle", value=q.shuffle_options, key=f"shuf_{q.qid}")
         for i, p in enumerate(q.pairs):
             c1, c2, c3 = st.columns([0.5, 2.5, 2.5])
             if c1.button("🗑️", key=f"dmat_{p.pid}"):
                 q.pairs.pop(i); st.rerun()
-            p.left  = c2.text_input("A", p.left,  label_visibility="collapsed", key=f"pl_{p.pid}")
-            p.right = c3.text_input("B", p.right, label_visibility="collapsed", key=f"pr_{p.pid}")
+            p.left  = c2.text_input("A", p.left,  label_visibility="collapsed", key=f"pl_{p.pid}", placeholder="Coluna A")
+            p.right = c3.text_input("B", p.right, label_visibility="collapsed", key=f"pr_{p.pid}", placeholder="Coluna B")
         if st.button("➕ Par"):
             q.pairs.append(MatchPair(new_id("p"), "", "")); st.rerun()
 
     elif mt == "shortanswer":
         st.info("O aluno terá de escrever uma resposta curta. O Moodle fará a correção automática, por isso deve prever a(s) resposta(s) exata(s).")
-        st.markdown("**Respostas Aceites como Corretas (100%):**")
-        for i, o in enumerate(q.options):
-            c1, c2 = st.columns([0.5, 5])
-            if c1.button("🗑️", key=f"dsa_{o.oid}"):
-                q.options.pop(i); st.rerun()
-            o.text = c2.text_input(f"Resposta {i+1}", o.text, label_visibility="collapsed", key=f"tsa_{o.oid}", placeholder="Ex: Lisboa")
-            o.is_correct = True
-        if st.button("➕ Adicionar outra variante aceite"):
-            q.options.append(ChoiceOption(new_id("o"), "", True)); st.rerun()
+        principal = st.text_input("Resposta correta", q.accepted_answers[0] if q.accepted_answers else "",
+                                  key=f"sa_{q.qid}", placeholder="Ex: Lisboa")
+        var = st.text_input("Variantes aceites (sep. ;)", "; ".join(q.accepted_answers[1:]),
+                            key=f"sav_{q.qid}", placeholder="Ex: lisboa; Lisbon")
+        q.accepted_answers = [principal] + [v for v in split_sc(var) if v != principal]
+        q.sa_case_sensitive = st.toggle("Distinguir maiúsculas/minúsculas", value=q.sa_case_sensitive, key=f"sacase_{q.qid}")
+
+    elif mt == "essay":
+        st.caption("O aluno responde em texto livre; a correção é feita pelo docente no Moodle.")
+
+    # Problemas desta questão
+    probs = validate_question(q, "Esta questão")
+    if probs:
+        with st.container(border=True):
+            for i in probs:
+                if not i.message.startswith("Importação:"):
+                    c = "red" if i.level == "ERRO" else "orange"
+                    st.markdown(f":{c}[**{i.level}**] {i.message}")
 
     # Pré-visualização
     st.divider()
     with st.expander("👁️ Pré-visualização (Clique para expandir/recolher)", expanded=False):
         if mt == "cloze":
-            st.markdown(q.prompt.replace("[ ]", " `[ ____ ]` "))
+            st.markdown("[ ____ ]".join(p.replace("\n", "  \n") for p in split_gaps(q.prompt)))
         elif mt == "cloze_mc":
-            st.markdown(q.prompt.replace("[ ]", " `[ ▼ ]` "))
+            st.markdown("[ ▼ ]".join(p.replace("\n", "  \n") for p in split_gaps(q.prompt)))
             if q.blanks:
                 st.markdown("---")
                 for i, b in enumerate(q.blanks):
@@ -715,7 +600,7 @@ def render_editor_questao():
                         st.markdown(f"&nbsp;&nbsp;&nbsp; {letra}) {opt}")
         elif "multichoice" in mt:
             st.write(q.prompt)
-            for o in q.options: st.write(f"⚪ {o.text}")
+            for o in q.options: st.write(f"{'⬜' if mt == 'multichoice_multi' else '⚪'} {o.text}")
         elif mt == "truefalse":
             st.write(q.prompt)
             st.write("---")
@@ -737,57 +622,68 @@ def render_editor_questao():
             st.write(q.prompt)
             st.markdown("---")
             st.markdown("**O aluno verá uma caixa de texto vazia. O sistema vai considerar CERTO se ele escrever:**")
-            for o in q.options:
-                if o.text.strip():
-                    st.markdown(f"✔️ `{o.text}`")
+            for a in q.accepted_answers:
+                if a.strip():
+                    st.markdown(f"✔️ `{a}`")
         else:
             st.write(q.prompt)
 
     st.write("")
     cs, cn = st.columns(2)
-    if cs.button("💾 Guardar e Sair", type="primary", use_container_width=True):
+    if cs.button("💾 Guardar e Sair", type="primary", width="stretch"):
         _editor_save(q)
         del st.session_state.draft_q
-        st.session_state.active_view = "Dashboard"
-        st.session_state.active_qid  = None
-        st.rerun()
-    if cn.button("⏩ Guardar e Seguir", use_container_width=True):
+        st.session_state.active_qid = None
+        go(voltar_para)
+    if cn.button("⏩ Guardar e Seguir", width="stretch",
+                 help="Questão existente: abre a seguinte. Questão nova: começa outra do mesmo tipo."):
         _editor_save(q)
-        next_q = Question(
-            qid=new_id("q"), ui_type=q.ui_type, moodle_type=q.moodle_type,
-            prompt="", section=q.section, meta=copy.deepcopy(q.meta)
-        )
-        if "multichoice" in q.moodle_type:
-            next_q.options = [ChoiceOption(new_id("o"), ""), ChoiceOption(new_id("o"), "")]
-        elif q.moodle_type == "truefalse":
-            next_q.options = [ChoiceOption(new_id("o"), "Verdadeiro", True), ChoiceOption(new_id("o"), "Falso", False)]
-        elif q.moodle_type == "matching":
-            next_q.pairs = [MatchPair(new_id("p"), "", "")]
-        st.session_state.draft_q     = next_q
-        st.session_state.active_qid  = None
+        pos = index_of(q.qid)
+        if st.session_state.active_qid and 0 <= pos < len(ta.questions) - 1:
+            nxt = ta.questions[pos + 1]
+            st.session_state.active_qid = nxt.qid
+            st.session_state.draft_q = copy.deepcopy(nxt)
+        else:
+            st.session_state.active_qid = None
+            st.session_state.draft_q = nova_questao(q.ui_type, base=q)
         st.rerun()
+
+
+def _so_uma_correta(q, oid):
+    """Escolha múltipla (1 correta): ao marcar uma opção, desmarca as outras."""
+    if st.session_state.get(f"chk_{oid}"):
+        for other in q.options:
+            k = f"chk_{other.oid}"
+            if other.oid != oid and k in st.session_state:
+                st.session_state[k] = False
 
 
 def _editor_save(q):
-    if st.session_state.active_qid:
-        for i, ex in enumerate(ta.questions):
-            if ex.qid == st.session_state.active_qid:
-                ta.questions[i] = copy.deepcopy(q)
-                break
+    q.import_notes = []          # a questão foi revista pelo docente
+    if q.moodle_type in ("cloze", "cloze_mc"):
+        sync_blanks(q)
+    saved = copy.deepcopy(q)
+    pos = index_of(st.session_state.active_qid) if st.session_state.active_qid else -1
+    if pos >= 0:
+        ta.questions[pos] = saved
     else:
-        ta.questions.append(copy.deepcopy(q))
+        ta.questions.append(saved)
+        st.session_state.active_qid = saved.qid
 
 
 def render_editor_exportar():
     c_back, c_tit = st.columns([1, 6])
-    if c_back.button("🔙 Voltar ao Painel"):
-        st.session_state.active_view = "Dashboard"
-        st.rerun()
+    if c_back.button("🔙 Voltar"):
+        go(st.session_state.return_view if st.session_state.return_view != "Exportar" else "Dashboard")
 
     c_tit.header("📦 Exportar Ficha")
 
     issues = validate_ficha(ta)
     update_ficha_status(ta, issues)
+
+    n_sel = len([q for q in ta.questions if q.export])
+    st.caption(f"Ficha **{ta.ta_name}** · {ta.language} · {n_sel} de {len(ta.questions)} questões selecionadas · "
+               f"categorias no Moodle: *Idioma / Nível / Competência*")
 
     ok = not any(i.level == "ERRO" for i in issues)
     if ok:
@@ -795,24 +691,30 @@ def render_editor_exportar():
     else:
         st.error("Resolva os erros abaixo.")
 
+    vistos = set()
     for i in issues:
         c = "red" if i.level == "ERRO" else "orange"
-        st.markdown(f":{c}[**{i.level}**] {i.message} ({i.where})")
+        c_msg, c_btn = st.columns([6, 1])
+        c_msg.markdown(f":{c}[**{i.level}**] {i.message} ({i.where})")
+        if i.qid and i.qid not in vistos:
+            vistos.add(i.qid)
+            if c_btn.button("✏️ Corrigir", key=f"fix_{i.qid}"):
+                open_editor(i.qid, "Exportar")
 
     if ok:
-        xml = build_moodle_xml_stub(ta)
-        st.download_button("📥 Descarregar XML", xml, "ficha.xml", "application/xml", type="primary")
+        xml = build_moodle_xml(ta)
+        st.download_button("📥 Descarregar XML", xml, f"{nome_ficheiro(ta.ta_name)}.xml", "application/xml", type="primary")
+        st.caption("💡 Guarde este ficheiro: para continuar a trabalhar nesta ficha mais tarde, "
+                   "use **Importar → Retomar ficha (Moodle XML)**.")
 
 
 # ══════════════════════════════════════════════════════════════════
-# MÓDULO IMPORTADOR — VIEWS
+# PAINEL DE TRIAGEM
 # ══════════════════════════════════════════════════════════════════
-
-def render_imp_dashboard():
+def render_triagem():
     st.title("🛒 Painel de Triagem")
-    df_atual = st.session_state.perguntas_df
 
-    if df_atual.empty:
+    if not ta.questions:
         with st.container(border=True):
             st.write("")
             col_center = st.columns([1, 2, 1])[1]
@@ -820,198 +722,228 @@ def render_imp_dashboard():
                 st.markdown(
                     "<div style='text-align:center; color:#888;'>"
                     "<h3>O carrinho está vazio</h3>"
-                    "<p>Use o menu à esquerda para <b>Importar Word</b> ou usar o <b>Assistente IA</b>.</p>"
+                    "<p>Use o menu à esquerda para <b>Importar Word</b>, <b>Retomar um XML</b>, "
+                    "usar o <b>Assistente IA</b> ou <b>Criar Ficha Manual</b>.</p>"
                     "</div>",
                     unsafe_allow_html=True
                 )
             st.write("")
         return
 
-    # Injeta de forma segura colunas de Escolha Múltipla caso não existam no DataFrame
-    for c in ["choice_a", "choice_b", "choice_c", "choice_d", "answer"]:
-        if c not in df_atual.columns:
-            df_atual[c] = ""
-
-    c_tot, c_view = st.columns([4, 1.5])
-    c_tot.subheader(f"Questões no carrinho ({len(df_atual)})")
-    view_mode = c_view.radio("Modo:", ["Tabela", "Cartões"], horizontal=True, label_visibility="collapsed")
-
+    st.subheader(f"Questões no carrinho ({len(ta.questions)})")
     st.markdown(
-        "Edite **Tipo**, **Nível** e **Tópico** diretamente na tabela. "
+        "Marque **Exportar?**, ajuste **Nível**, **Competência** e **Pontos** diretamente na tabela. "
         "Selecione linhas e prima `Delete` para eliminar. "
-        "Use **Edição Profunda** para editar o enunciado completo."
+        "Para alterar o enunciado, as opções ou a resposta correta use **Editar**."
     )
-    st.divider()
 
-    if view_mode == "Tabela":
-        cols_visiveis = [c for c in ["Exportar", "ID", "Secção", "Tipo", "Nível", "Tópico", "Enunciado", "choice_a", "choice_b", "choice_c", "choice_d", "answer"] if c in df_atual.columns]
-        edited = st.data_editor(
-            df_atual[cols_visiveis],
-            use_container_width=True,
-            hide_index=True,
-            num_rows="dynamic",
-            column_config={
-                "Exportar":  st.column_config.CheckboxColumn("Exportar?", default=True, width="small"),
-                "ID":        st.column_config.TextColumn("ID", disabled=True, width="small"),
-                "Secção":    st.column_config.TextColumn("Secção", disabled=True, width="medium"),
-                "Tipo":      st.column_config.SelectboxColumn("Tipo", options=list(TIPO_ICONS.keys()), width="medium"),
-                "Nível":     st.column_config.SelectboxColumn("Nível", options=NIVEL_OPTIONS, width="small"),
-                "Tópico":    st.column_config.SelectboxColumn("Tópico", options=TOPICO_OPTIONS, width="small"),
-                "Enunciado": st.column_config.TextColumn("Enunciado", width="large"),
-                "choice_a":  st.column_config.TextColumn("Opção A", width="medium"),
-                "choice_b":  st.column_config.TextColumn("Opção B", width="medium"),
-                "choice_c":  st.column_config.TextColumn("Opção C", width="medium"),
-                "choice_d":  st.column_config.TextColumn("Opção D", width="medium"),
-                "answer":    st.column_config.SelectboxColumn("Correta", options=["a", "b", "c", "d"], width="small"),
-            },
-            key="tabela_carrinho"
-        )
-        if len(edited) < len(df_atual):
-            st.session_state.perguntas_df = st.session_state.perguntas_df.iloc[:len(edited)].copy()
-            for col in cols_visiveis:
-                if col in edited.columns:
-                    st.session_state.perguntas_df[col] = edited[col].values
-            st.rerun()
-        else:
-            for col in cols_visiveis:
-                if col in edited.columns:
-                    st.session_state.perguntas_df[col] = edited[col].values
-    else:
-        for idx, row in df_atual.iterrows():
-            tipo  = row.get("Tipo", "Desconhecido")
-            icon  = TIPO_ICONS.get(tipo, "❓")
-            id_q  = row.get("ID", f"Q{idx+1:02d}")
-            nivel = row.get("Nível", "—")
-            seccao = row.get("Secção", "—")
+    rows = []
+    for i, q in enumerate(ta.questions, start=1):
+        erros = n_erros(q)
+        estado = "❌ " + str(erros) + " erro(s)" if erros else ("⚠️ rever" if q.import_notes else "✅")
+        rows.append({
+            "qid": q.qid,
+            "Exportar": q.export,
+            "Nº": i,
+            "Estado": estado,
+            "Secção": q.section,
+            "Tipo": f"{TYPE_ICON.get(q.moodle_type, '')} {q.ui_type}",
+            "Nível": q.meta.difficulty if q.meta.difficulty in NIVEIS else ta.default_level,
+            "Competência": q.meta.competence or SEM_COMP,
+            "Pontos": float(q.meta.points) if q.moodle_type != "description" else 0.0,
+            "Enunciado": q.prompt.replace("\n", " ⏎ ")[:200],
+        })
+    df = pd.DataFrame(rows).set_index("qid")
 
-            with st.container(border=True):
-                c_num, c_body, c_acts = st.columns([0.5, 4.5, 1])
-                c_num.markdown(f"### {icon}")
-                with c_body:
-                    st.markdown(f"**{id_q}** &nbsp;|&nbsp; {tipo} &nbsp;|&nbsp; Nível {nivel}")
-                    st.caption(f"Secção: {seccao}")
-                    enunciado_preview = row.get("Enunciado", "")
-                    st.markdown(f"_{enunciado_preview[:120]}{'…' if len(enunciado_preview) > 120 else ''}_")
-                with c_acts:
-                    if st.button("✏️ Editar", key=f"card_edit_{id_q}", use_container_width=True):
-                        st.session_state.view_details_id = id_q
-                        st.session_state.imp_view = "Detalhes"
-                        st.rerun()
-                    if st.button("🗑️ Apagar", key=f"card_del_{id_q}", use_container_width=True):
-                        st.session_state.perguntas_df = df_atual.drop(index=idx).reset_index(drop=True)
-                        st.rerun()
+    c_all, c_none, _ = st.columns([1, 1, 4])
+    if c_all.button("☑️ Selecionar todas", width="stretch"):
+        for q in ta.questions: q.export = True
+        st.session_state.triagem_ver += 1; st.rerun()
+    if c_none.button("⬜ Desmarcar todas", width="stretch"):
+        for q in ta.questions: q.export = False
+        st.session_state.triagem_ver += 1; st.rerun()
+
+    edited = st.data_editor(
+        df,
+        width="stretch",
+        hide_index=True,
+        num_rows="delete",
+        column_config={
+            "Exportar":    st.column_config.CheckboxColumn("Exportar?", width="small"),
+            "Nº":          st.column_config.NumberColumn("Nº", disabled=True, width="small"),
+            "Secção":      st.column_config.TextColumn("Secção", disabled=True, width="small"),
+            "Tipo":        st.column_config.TextColumn("Tipo", disabled=True, width="medium"),
+            "Nível":       st.column_config.SelectboxColumn("Nível", options=NIVEIS, required=True, width="small"),
+            "Competência": st.column_config.SelectboxColumn("Competência", options=[SEM_COMP] + COMPETENCIAS, required=True, width="medium"),
+            "Pontos":      st.column_config.NumberColumn("Pontos", min_value=0.0, step=0.5, width="small"),
+            "Enunciado":   st.column_config.TextColumn("Enunciado", disabled=True, width="large"),
+            "Estado":      st.column_config.TextColumn("Estado", disabled=True, width="small"),
+        },
+        key=f"triagem_{st.session_state.triagem_ver}",
+    )
+
+    # Aplicar alterações à ficha (por identificador, nunca por posição)
+    restantes = set(edited.index)
+    apagadas = [q for q in ta.questions if q.qid not in restantes]
+    for qid, row in edited.iterrows():
+        q = get_question_by_id(qid)
+        if q is None:
+            continue
+        q.export = bool(row["Exportar"])
+        q.meta.difficulty = row["Nível"] or q.meta.difficulty
+        q.meta.competence = "" if row["Competência"] in (None, SEM_COMP) else row["Competência"]
+        if q.moodle_type != "description" and pd.notna(row["Pontos"]) and row["Pontos"] > 0:
+            q.meta.points = float(row["Pontos"])
+    if apagadas:
+        ta.questions[:] = [q for q in ta.questions if q.qid in restantes]
+        st.session_state.triagem_ver += 1
+        st.rerun()
 
     st.divider()
     c_edit, c_exp = st.columns([1.5, 1])
 
     with c_edit:
         st.markdown("#### ✏️ Edição Profunda")
-        df_ref = st.session_state.perguntas_df
-        if not df_ref.empty:
-            opcoes = (df_ref["ID"] + " — " + df_ref["Enunciado"].str[:55] + "…").tolist()
-            sel = st.selectbox("Pergunta:", opcoes, label_visibility="collapsed")
-            if st.button("✏️ Editar Selecionada", type="primary", use_container_width=True):
-                st.session_state.view_details_id = sel.split(" — ")[0]
-                st.session_state.imp_view = "Detalhes"
-                st.rerun()
+        opcoes = {f"{i}. {q.title or q.ui_type} — {q.prompt[:50].replace(chr(10), ' ')}…": q.qid
+                  for i, q in enumerate(ta.questions, start=1)}
+        sel = st.selectbox("Pergunta:", list(opcoes.keys()), label_visibility="collapsed")
+        if st.button("✏️ Editar Selecionada", type="primary", width="stretch"):
+            open_editor(opcoes[sel], "Triagem")
 
     with c_exp:
         st.markdown("#### 💾 Exportação de Conteúdos")
-        if not st.session_state.perguntas_df.empty:
-            csv = st.session_state.perguntas_df.to_csv(index=False).encode('utf-8')
-            st.download_button(
-                label="📥 Descarregar Tabela (CSV)",
-                data=csv,
-                file_name="triagem_babelium.csv",
-                mime="text/csv",
-                use_container_width=True,
-                type="secondary"
-            )
-            
-            st.write("")
-            
-            # GERAÇÃO E EXPORTAÇÃO NATIVA DO BANCO DE PERGUNTAS EM MOODLE XML
-            from utils import gerar_moodle_xml
-            lista_triagem = st.session_state.perguntas_df.to_dict(orient="records")
-            
-            lista_adaptada = []
-            for item in lista_triagem:
-                lista_adaptada.append({
-                    "name": item.get("ID", "Pergunta"),
-                    "questiontext": item.get("Enunciado", ""),
-                    "choice_a": item.get("choice_a", ""),
-                    "choice_b": item.get("choice_b", ""),
-                    "choice_c": item.get("choice_c", ""),
-                    "choice_d": item.get("choice_d", ""),
-                    "answer": item.get("answer", "a"),
-                    "Exportar": item.get("Exportar", True)
-                })
-            
-            lista_filtrada = [q for q in lista_adaptada if q.get("Exportar", True)]
-            xml_ready = gerar_moodle_xml(lista_filtrada)
-            
-            st.download_button(
-                label="📦 Exportar para Moodle XML",
-                data=xml_ready,
-                file_name=f"moodle_fichas_{time.strftime('%Y%m%d')}.xml",
-                mime="application/xml",
-                use_container_width=True,
-                type="primary"
-            )
-        else:
-            st.warning("O carrinho está vazio.")
+        csv = df.drop(columns=["Estado"]).to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="📥 Descarregar Tabela (CSV)",
+            data=csv,
+            file_name="triagem_babelium.csv",
+            mime="text/csv",
+            width="stretch",
+            type="secondary"
+        )
+        if st.button("📦 Validar e Exportar para Moodle XML", type="primary", width="stretch"):
+            st.session_state.return_view = "Triagem"
+            go("Exportar")
 
-def render_imp_importar_word():
-    st.title("📥 Importar Documento Word")
-    st.caption("Extraia perguntas de um ficheiro .docx e adicione-as ao Painel de Triagem.")
 
-    if docx is None:
-        st.error("A biblioteca `python-docx` não está instalada. Execute `pip install python-docx`.")
+# ══════════════════════════════════════════════════════════════════
+# IMPORTAR (WORD / MOODLE XML)
+# ══════════════════════════════════════════════════════════════════
+def _mostrar_relatorio():
+    rep = st.session_state.imp_report
+    if not rep:
         return
-
     with st.container(border=True):
-        st.markdown("#### Configuração de Importação")
-        c_nivel, c_curso = st.columns(2)
-        st.session_state.nivel_global = c_nivel.selectbox(
-            "Nível QECR das perguntas", NIVEL_OPTIONS,
-            index=NIVEL_OPTIONS.index(st.session_state.nivel_global)
-        )
-        st.session_state.curso_global = c_curso.text_input(
-            "Curso", value=st.session_state.curso_global, placeholder="Ex: PLE, Inglês B1"
-        )
+        st.markdown(f"#### ✅ {rep['titulo']}")
+        if rep.get("por_tipo"):
+            st.markdown(" · ".join(f"{TYPE_ICON.get(t, '')} {_UI_LABEL_IMP.get(t, t)}: **{n}**"
+                                   for t, n in rep["por_tipo"].items()))
+        if rep.get("rever"):
+            st.warning(f"**{len(rep['rever'])} questão(ões) precisam de revisão** (marcadas com ⚠️ no painel):")
+            for linha in rep["rever"]:
+                st.markdown(f"- {linha}")
+        for linha in rep.get("ignorado", []):
+            st.caption(f"ℹ️ Ignorado: {linha}")
+        if st.button("🛒 Abrir no Painel de Triagem", type="primary"):
+            st.session_state.imp_report = None
+            go("Triagem")
 
-    with st.container(border=True):
-        st.markdown("#### Ficheiro Word")
-        uploaded_file = st.file_uploader(
-            "Arraste ou selecione um ficheiro .docx",
-            type=["docx"],
-            label_visibility="collapsed"
-        )
-        if uploaded_file is not None:
-            st.success(f"📄 **{uploaded_file.name}** carregado.")
-            if st.button("🔄 Processar e Adicionar ao Carrinho", type="primary", use_container_width=True):
-                with st.spinner("A extrair perguntas do documento..."):
-                    prox_id = obter_proximo_id()
-                    novo_df = extrair_perguntas_docx(uploaded_file, start_id=prox_id)
 
-                if not novo_df.empty:
-                    st.session_state.perguntas_df = pd.concat(
-                        [st.session_state.perguntas_df, novo_df],
-                        ignore_index=True
-                    )
-                    st.success(f"✅ **{len(novo_df)} perguntas** adicionadas ao carrinho!")
-                    time.sleep(1)
-                    st.session_state.imp_view = "Dashboard"
+def _contar_tipos(qs):
+    por_tipo = {}
+    for q in qs:
+        por_tipo[q.moodle_type] = por_tipo.get(q.moodle_type, 0) + 1
+    return por_tipo
+
+
+def render_importar():
+    st.title("📥 Importar")
+    tab_word, tab_xml = st.tabs(["📄 Documento Word (.docx)", "🔁 Retomar ficha (Moodle XML)"])
+
+    with tab_word:
+        st.caption("Extraia perguntas de um ficheiro .docx (Template BabeliUM) e adicione-as ao carrinho.")
+        if docx is None:
+            st.error("A biblioteca `python-docx` não está instalada. Execute `pip install python-docx`.")
+        else:
+            with st.container(border=True):
+                st.markdown("#### Configuração de Importação")
+                c_nivel, c_comp = st.columns(2)
+                nivel = c_nivel.selectbox("Nível QECR das perguntas", NIVEIS,
+                                          index=NIVEIS.index(ta.default_level) if ta.default_level in NIVEIS else 1)
+                comp = c_comp.selectbox("Competência (opcional)", [SEM_COMP] + COMPETENCIAS)
+            with st.container(border=True):
+                st.markdown("#### Ficheiro Word")
+                up = st.file_uploader("Arraste ou selecione um ficheiro .docx", type=["docx"],
+                                      label_visibility="collapsed", key="up_docx")
+                if up is not None and st.button("🔄 Processar e Adicionar ao Carrinho", type="primary", width="stretch"):
+                    with st.spinner("A extrair perguntas do documento..."):
+                        try:
+                            novas, rel = importar_docx(up, nivel, "" if comp == SEM_COMP else comp)
+                        except Exception as e:
+                            novas, rel = [], None
+                            st.error(f"Não foi possível ler o documento: {e}")
+                    if novas:
+                        inicio = len(ta.questions)
+                        ta.questions.extend(novas)
+                        st.session_state.imp_report = {
+                            "titulo": f"{len(novas)} questões importadas de «{up.name}»",
+                            "por_tipo": _contar_tipos(novas),
+                            "rever": [f"**{inicio + i + 1}. {q.title}** — " + " ".join(q.import_notes)
+                                      for i, q in enumerate(novas) if q.import_notes],
+                            "ignorado": rel["ignorado"] if rel else [],
+                        }
+                        st.rerun()
+                    elif rel is not None:
+                        st.error("Nenhuma pergunta encontrada neste ficheiro. Verifique se o documento "
+                                 "segue o Template BabeliUM.")
+
+    with tab_xml:
+        st.caption("Abra um ficheiro Moodle XML exportado por esta aplicação para continuar a editar a ficha. "
+                   "Também lê ficheiros Moodle XML de outras origens (tipos de pergunta suportados pelo editor).")
+        with st.container(border=True):
+            up_x = st.file_uploader("Selecione o ficheiro .xml", type=["xml"], label_visibility="collapsed", key="up_xml")
+            modo = st.radio("O que fazer com a ficha atual?",
+                            ["Substituir a ficha atual", "Acrescentar à ficha atual"],
+                            index=0 if not ta.questions else 1, horizontal=True)
+            if up_x is not None and st.button("🔁 Abrir ficha", type="primary", width="stretch"):
+                try:
+                    meta, novas, avisos = parse_moodle_xml(up_x.getvalue())
+                except ValueError as e:
+                    st.error(str(e))
+                    meta, novas, avisos = None, [], None
+                if novas:
+                    if modo.startswith("Substituir"):
+                        nova_ta = TA(ta_id=new_id("ta"))
+                        if meta:
+                            nova_ta.ta_name = meta.get("ta_name", nova_ta.ta_name)
+                            nova_ta.language = meta.get("language", nova_ta.language)
+                            nova_ta.default_level = meta.get("default_level", nova_ta.default_level)
+                            nova_ta.penalty = float(meta.get("penalty", nova_ta.penalty))
+                        else:
+                            nova_ta.ta_name = os.path.splitext(up_x.name)[0]
+                        nova_ta.questions = novas
+                        st.session_state.ta = nova_ta
+                    else:
+                        ta.questions.extend(novas)
+                    st.session_state.imp_report = {
+                        "titulo": f"{len(novas)} questões recuperadas de «{up_x.name}»"
+                                  + ("" if meta else " (ficheiro Moodle XML externo)"),
+                        "por_tipo": _contar_tipos(novas),
+                        "rever": [f"**{q.title or q.ui_type}** — " + " ".join(q.import_notes)
+                                  for q in novas if q.import_notes],
+                        "ignorado": avisos or [],
+                    }
                     st.rerun()
-                else:
-                    st.error(
-                        "Nenhuma pergunta encontrada neste ficheiro.\n\n"
-                        "Verifique se os enunciados estão em **negrito** e se o documento "
-                        "segue a estrutura BabeliUM padrão."
-                    )
+                elif avisos is not None:
+                    st.error("Não foram encontradas perguntas neste ficheiro.")
+
+    _mostrar_relatorio()
 
 
-def render_imp_gerador_ia():
+# ══════════════════════════════════════════════════════════════════
+# GERADOR IA (pré-visualização)
+# ══════════════════════════════════════════════════════════════════
+def render_gerador_ia():
     st.title("✨ Assistente IA")
     st.caption(
         "Modo de pré-visualização — simula a futura integração com a API OpenAI. "
@@ -1022,11 +954,11 @@ def render_imp_gerador_ia():
         st.markdown("#### Parâmetros de Geração")
         c1, c2 = st.columns(2)
         lingua = c1.selectbox("Língua", LINGUAS)
-        nivel  = c2.selectbox("Nível QECR", NIVEL_OPTIONS, index=1)
+        nivel  = c2.selectbox("Nível QECR", NIVEIS, index=1)
 
         c3, c4 = st.columns(2)
         topico    = c3.text_input("Tópico / Tema", placeholder="Ex: Rotinas diárias, Viagens…")
-        tipo_perg = c4.selectbox("Tipo de Pergunta", [t for t in TIPO_ICONS.keys() if t != "Desconhecido"])
+        tipo_perg = c4.selectbox("Tipo de Pergunta", TIPOS_IA)
 
         st.markdown("---")
 
@@ -1037,149 +969,33 @@ def render_imp_gerador_ia():
             O sistema enviará à API um *system prompt* contendo:
             - Os **descritores QECR** do nível selecionado
             - O **contexto do BabeliUM** (língua, tópico, tipo de exercício)
-            - A **estrutura JSON esperada** para integração direta no DataFrame
+            - A **estrutura JSON esperada** para integração direta no carrinho
 
             *Por agora, o botão abaixo injeta um exemplo pedagógico real.*
             """)
 
-        if st.button("🪄 Gerar e Adicionar ao Carrinho", type="primary", use_container_width=True):
+        if st.button("🪄 Gerar e Adicionar ao Carrinho", type="primary", width="stretch"):
             with st.spinner("A simular geração IA…"):
                 time.sleep(1.2)
 
-            exemplo  = obter_exemplo_ia(lingua, nivel, topico, tipo_perg)
-            prox_id  = obter_proximo_id()
-            nova_linha = {
-                "Exportar":  True,
-                "ID":        f"Q{prox_id:02d}",
-                "Secção":    f"IA — {lingua}",
-                "Enunciado": exemplo["enunciado"],
-                "Pares":     exemplo.get("pares", []),
-                "Tipo":      exemplo["tipo"],
-                "Nível":     nivel,
-                "Tópico":    topico if topico else "Tema 1",
-                "choice_a":  "", "choice_b": "", "choice_c": "", "choice_d": "", "answer": ""
-            }
-            st.session_state.perguntas_df = pd.concat(
-                [st.session_state.perguntas_df, pd.DataFrame([nova_linha])],
-                ignore_index=True
-            )
-            st.success(f"✅ Pergunta de **{lingua} — {nivel}** adicionada ao carrinho!")
+            exemplo = obter_exemplo_ia(lingua, nivel, topico, tipo_perg)
+            ctx = {"section": f"IA — {lingua}", "level": nivel, "competence": ""}
+            linhas = [l for l in exemplo["enunciado"].split("\n") if l.strip()]
+            instr, resto = (linhas[0], linhas[1:]) if linhas else ("", [])
+            if exemplo.get("pares"):
+                q = Question(qid=new_id("q"), ui_type="Associação (Matching)", moodle_type="matching",
+                             prompt=exemplo["enunciado"], section=ctx["section"])
+                q.meta.difficulty = nivel
+                q.pairs = [MatchPair(new_id("p"), p["esquerda"], p["direita"]) for p in exemplo["pares"]]
+                novas = [q]
+            else:
+                novas = classificar_bloco(instr, resto, [], ctx)
+            for i, q in enumerate(novas, start=1):
+                q.title = f"IA {nivel} {i}"
+            ta.questions.extend(novas)
+            st.success(f"✅ {len(novas)} questão(ões) de **{lingua} — {nivel}** adicionada(s) ao carrinho!")
             time.sleep(1)
-            st.session_state.imp_view = "Dashboard"
-            st.rerun()
-
-
-def render_imp_detalhes():
-    id_atual = st.session_state.view_details_id
-    df       = st.session_state.perguntas_df
-    idx_list = df.index[df["ID"] == id_atual].tolist()
-
-    if not idx_list:
-        st.session_state.imp_view = "Dashboard"
-        st.rerun()
-        return
-
-    idx   = idx_list[0]
-    linha = df.iloc[idx].to_dict()
-
-    c_back, c_tit = st.columns([1, 6])
-    if c_back.button("🔙 Voltar"):
-        st.session_state.imp_view = "Dashboard"
-        st.rerun()
-    c_tit.subheader(f"✏️ Edição Profunda — {id_atual}")
-    st.divider()
-
-    with st.container(border=True):
-        st.markdown("**Metadados**")
-        cm1, cm2, cm3 = st.columns(3)
-        tipos_list   = [t for t in TIPO_ICONS.keys()]
-        tipo_atual   = linha.get("Tipo", "Desconhecido")
-        novo_tipo    = cm1.selectbox("Tipo", tipos_list, index=tipos_list.index(tipo_atual) if tipo_atual in tipos_list else 0)
-        nivel_atual  = linha.get("Nível", "A2")
-        novo_nivel   = cm2.selectbox("Nível QECR", NIVEL_OPTIONS, index=NIVEL_OPTIONS.index(nivel_atual) if nivel_atual in NIVEL_OPTIONS else 1)
-        topico_atual = linha.get("Tópico", "Tema 1")
-        novo_topico  = cm3.selectbox("Tópico", TOPICO_OPTIONS, index=TOPICO_OPTIONS.index(topico_atual) if topico_atual in TOPICO_OPTIONS else 0)
-
-    with st.container(border=True):
-        st.markdown("**Enunciado**")
-        st.caption("Corrija ou reformule o texto. As alterações guardam-se ao clicar em 'Guardar'.")
-        novo_enunciado = st.text_area(
-            "Enunciado", value=linha.get("Enunciado", ""),
-            height=220, label_visibility="collapsed"
-        )
-
-    pares_atuais = linha.get("Pares", [])
-    novos_pares  = []
-
-    if novo_tipo == "Associação":
-        with st.container(border=True):
-            st.markdown("**Pares de Associação**")
-            st.caption("Coluna A (pergunta) ↔ Coluna B (resposta). Use 🗑️ para eliminar ou ➕ para adicionar.")
-            key_pares = f"pares_edit_{id_atual}"
-            if key_pares not in st.session_state:
-                init = pares_atuais if isinstance(pares_atuais, list) and pares_atuais else [{"esquerda": "", "direita": ""}]
-                st.session_state[key_pares] = copy.deepcopy(init)
-
-            temp = []
-            for i, par in enumerate(st.session_state[key_pares]):
-                c_del, c_esq, c_dir = st.columns([0.3, 2, 2])
-                if c_del.button("🗑️", key=f"del_par_{id_atual}_{i}"):
-                    st.session_state[key_pares].pop(i); st.rerun()
-                esq  = c_esq.text_input(f"A #{i+1}", par.get("esquerda", ""), label_visibility="collapsed", placeholder="Coluna A", key=f"esq_{id_atual}_{i}")
-                dir_ = c_dir.text_input(f"B #{i+1}", par.get("direita",   ""), label_visibility="collapsed", placeholder="Coluna B", key=f"dir_{id_atual}_{i}")
-                temp.append({"esquerda": esq, "direita": dir_})
-            novos_pares = temp
-
-            if st.button("➕ Adicionar par"):
-                st.session_state[key_pares].append({"esquerda": "", "direita": ""}); st.rerun()
-
-    with st.expander("👁️ Pré-visualização (clique para expandir)", expanded=False):
-        icon = TIPO_ICONS.get(novo_tipo, "❓")
-        st.markdown(f"**{icon} {novo_tipo}** — Nível {novo_nivel}")
-        st.markdown("---")
-        st.markdown(novo_enunciado)
-        if novo_tipo == "Associação" and novos_pares:
-            st.markdown("---")
-            ca, cb = st.columns(2)
-            ca.markdown("**Coluna A**")
-            cb.markdown("**Coluna B**")
-            for p in novos_pares:
-                if p.get("esquerda"): ca.markdown(f"- {p['esquerda']}")
-                if p.get("direita"):  cb.markdown(f"🔹 {p['direita']}")
-
-    st.write("")
-    cs, cn, cc = st.columns(3)
-
-    def _guardar():
-        st.session_state.perguntas_df.at[idx, "Enunciado"] = novo_enunciado
-        st.session_state.perguntas_df.at[idx, "Tipo"]      = novo_tipo
-        st.session_state.perguntas_df.at[idx, "Nível"]     = novo_nivel
-        st.session_state.perguntas_df.at[idx, "Tópico"]    = novo_topico
-        if novo_tipo == "Associação":
-            st.session_state.perguntas_df.at[idx, "Pares"] = novos_pares
-
-    if cs.button("💾 Guardar e Voltar", type="primary", use_container_width=True):
-        _guardar()
-        st.success("✅ Alterações guardadas.")
-        time.sleep(0.7)
-        st.session_state.imp_view = "Dashboard"
-        st.rerun()
-
-    if cn.button("⏭️ Guardar e Seguir", use_container_width=True):
-        _guardar()
-        df_nav = st.session_state.perguntas_df
-        pos    = df_nav.index.get_loc(idx)
-        if pos + 1 < len(df_nav):
-            st.session_state.view_details_id = df_nav.iloc[pos + 1]["ID"]
-            st.rerun()
-        else:
-            st.info("Chegou à última pergunta.")
-            st.session_state.imp_view = "Dashboard"
-            st.rerun()
-
-    if cc.button("❌ Cancelar", use_container_width=True):
-        st.session_state.imp_view = "Dashboard"
-        st.rerun()
+            go("Triagem")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1270,7 +1086,7 @@ def render_conversor_CSV():
             
             st.success("✅ Ficheiro processado com sucesso!")
             
-            df_final = st.data_editor(df_moodle, use_container_width=True, hide_index=True)
+            df_final = st.data_editor(df_moodle, width="stretch", hide_index=True)
             
             csv_ready = df_final.to_csv(
                 index=False, sep=',', encoding='utf-8', quoting=1, lineterminator='\n'
@@ -1282,26 +1098,21 @@ def render_conversor_CSV():
                 file_name=f"moodle_inscricao_{time.strftime('%Y%m%d')}.csv",
                 mime="text/csv",
                 type="primary",
-                use_container_width=True
+                width="stretch"
             )
             
         except Exception as e:
             st.error(f"Erro ao processar o ficheiro: {e}")
 
-
 # ══════════════════════════════════════════════════════════════════
 # ROUTER PRINCIPAL
 # ══════════════════════════════════════════════════════════════════
-if st.session_state.modulo_ativo == "editor":
-    view = st.session_state.active_view
-    if   view == "Dashboard": render_editor_dashboard()
-    elif view == "Editor":    render_editor_questao()
-    elif view == "Exportar":  render_editor_exportar()
-
-else:  # importador
-    view = st.session_state.imp_view
-    if   view == "Dashboard":    render_imp_dashboard()
-    elif view == "Importar_Word": render_imp_importar_word()
-    elif view == "Gerador_IA":   render_imp_gerador_ia()
-    elif view == "Detalhes":     render_imp_detalhes()
-    elif view == "Conversor_CSV": render_conversor_CSV()
+view = st.session_state.view
+if   view == "Dashboard":     render_editor_dashboard()
+elif view == "Editor":        render_editor_questao()
+elif view == "Exportar":      render_editor_exportar()
+elif view == "Importar":      render_importar()
+elif view == "Gerador_IA":    render_gerador_ia()
+elif view == "Triagem":       render_triagem()
+elif view == "Conversor_CSV": render_conversor_CSV()
+else:                          render_editor_dashboard()
