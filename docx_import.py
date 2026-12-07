@@ -37,7 +37,7 @@ UI_LABEL = {
 INSTRUCOES = [
     ("matching", ["faça corresponder", "faz corresponder", "associe", "relacione", "ligue", "estabeleça a correspondência",
                   "match ", "match the", "complete as frases da coluna"]),
-    ("multichoice", ["selecione", "seleccione", "escolha", "assinale a opção", "assinale as opções", "indique a opção",
+    ("multichoice", ["selecione", "seleccione", "escolha", "escolhendo", "alternativa", "assinale a opção", "assinale as opções", "indique a opção",
                      "choose the", "select the", "circle the", "tick the"]),
     ("cloze", ["complete", "preencha", "conjugue", "fill in", "fill the"]),
     ("essay", ["identifique e corrija", "identifique os erros", "corrija", "escreva", "redija", "responda",
@@ -324,7 +324,7 @@ def _associacao(instr: str, linhas: List[str], tab: dict, ctx: dict) -> Question
     for i, (_, t) in enumerate(esq):
         q.pairs.append(MatchPair(new_id("p"), t, dir_[i][1] if i < len(dir_) else ""))
     q.distractors_right = [t for _, t in dir_[len(esq):]]
-    if esq_rotulados and len(dir_) != len(esq):
+    if len(dir_) != len(esq) or esq_rotulados:
         q.import_notes.append("Pares definidos pela ordem das linhas — confirme as correspondências.")
     q._tab = tab
     return q
@@ -335,7 +335,7 @@ def classificar_bloco(instr: str, linhas: List[str], tabelas: list, ctx: dict) -
     linhas = [l for l in linhas if l.strip()]
     sugestao = tipo_por_instrucao(instr) if instr else None
     tem_parenteses = any(_linha_de_opcoes(l) for l in linhas)
-    tem_opcoes = sum(1 for l in linhas if OPTION_LINE.match(l)) >= 2 and sugestao in (None, "multichoice")
+    tem_opcoes = sum(1 for l in linhas if OPTION_LINE.match(l)) >= 2 and sugestao not in ("essay", "truefalse")
     tem_lacunas = any(GAP_WORD.search(l) for l in linhas) or bool(GAP_WORD.search(instr or ""))
 
     if tabelas and sugestao in (None, "matching"):
@@ -426,17 +426,42 @@ def _aplicar_chave(qs: List[Question], txt: str) -> bool:
     tipo = qs[0].moodle_type
 
     if tipo.startswith("multichoice"):
+        num_letra = re.findall(r"(?<![\w])(\d{1,2})\s*[-–—]\s*\(?([a-hA-H])\b", txt)
+        if num_letra:
+            mapa = {int(n): l.lower() for n, l in num_letra}
+            ok = 0
+            for i, q in enumerate(qs):
+                item = getattr(q, "_item", "")
+                n = int(item) if item.isdigit() else i + 1
+                letra = mapa.get(n)
+                k = ord(letra) - 97 if letra else -1
+                if 0 <= k < len(q.options):
+                    for j, x in enumerate(q.options):
+                        x.is_correct = (j == k)
+                    q.moodle_type, q.ui_type = "multichoice_single", UI_LABEL["multichoice_single"]
+                    q.import_notes = [x for x in q.import_notes if "correta" not in x.lower()]
+                    ok += 1
+                else:
+                    q.import_notes.append(f"A chave não indica a resposta do item {n}.")
+            return ok > 0
         itens = _linhas_chave(txt)
         if len(itens) == 1 and len(qs) > 1:
             itens = [("", p.strip()) for p in re.split(r"[;,]", itens[0][1]) if p.strip()]
         por_rotulo = {r: a for r, a in itens if r}
+        pela_ordem = len(itens) == len(qs) or len(por_rotulo) < len(itens)
         ok = 0
         for i, q in enumerate(qs):
             item = getattr(q, "_item", "")
-            resp = por_rotulo.get(item) if item in por_rotulo else (itens[i][1] if i < len(itens) else None)
+            if pela_ordem:
+                rot, resp = itens[i] if i < len(itens) else ("", None)
+            else:
+                rot, resp = item, por_rotulo.get(item)
             if resp is None:
                 continue
             o = _corresponde(resp, q.options)
+            if o is None and pela_ordem and len(rot) == 1 and rot.isalpha():
+                k = ord(rot) - 97          # "b) pude" -> 2.ª opção
+                o = q.options[k] if 0 <= k < len(q.options) else None
             if o:
                 for x in q.options:
                     x.is_correct = (x is o)
@@ -449,28 +474,40 @@ def _aplicar_chave(qs: List[Question], txt: str) -> bool:
 
     q = qs[0]
     if tipo == "cloze":
-        respostas = [a.strip() for a in re.split(r"[,;\n]", txt) if a.strip()]
-        respostas = [_limpa_prefixo(a) if re.match(r"^\(?[a-z0-9]{1,2}[\.\)]\s", a) else a for a in respostas]
+        linhas = [l.strip() for l in txt.split("\n") if l.strip()]
+        if len(linhas) > 1:
+            respostas = linhas
+        else:
+            respostas = [a.strip() for a in re.split(r"[,;]", txt) if a.strip()]
+        respostas = [_limpa_prefixo(a) if re.match(r"^\(?[a-z0-9]{1,2}[\.\)\-]\s*", a) else a for a in respostas]
+        notas = [m.group(0).strip() for a in respostas for m in [re.search(r"\s*\([^)]*\)\s*$", a)] if m]
+        respostas = [re.sub(r"\s*\([^)]*\)\s*$", "", a).strip() or a for a in respostas]
         for b, a in zip(q.blanks, respostas):
             b.answers = [v.strip() for v in a.split("/") if v.strip()] or [a]
         q.import_notes = [n for n in q.import_notes if "lacuna" not in n.lower()]
+        if notas:
+            q.import_notes.append("A chave tem observações do docente: " + " ".join(notas))
         if len(respostas) != len(q.blanks):
             q.import_notes.append(f"A chave tem {len(respostas)} resposta(s) para {len(q.blanks)} lacuna(s) — confirme.")
         return True
 
     if tipo == "matching" and hasattr(q, "_tab"):
-        mapa = re.findall(r"([A-Za-z])\s*[–\-—:→>]+\s*(\d{1,2})", txt)
-        if not mapa:
-            return False
         esq = {r: t for r, t in q._tab["esq"]}
         dir_ = {r: t for r, t in q._tab["dir"]}
+        mapa = [(a.upper(), b.upper()) for a, b in
+                re.findall(r"\b([A-Za-z]|\d{1,2})\s*\)?\s*[–\-—:→>]+\s*\(?([A-Za-z]|\d{1,2})\b", txt)]
+        mapa = [(a, b) for a, b in mapa if a in esq and b in dir_]
+        if not mapa:
+            return False
         usados = set()
         q.pairs = []
-        for letra, num in mapa:
-            if letra.upper() in esq and num in dir_:
-                q.pairs.append(MatchPair(new_id("p"), esq[letra.upper()], dir_[num]))
-                usados.add(num)
+        for a, b in mapa:
+            if b not in usados:
+                q.pairs.append(MatchPair(new_id("p"), esq[a], dir_[b]))
+                usados.add(b)
         q.distractors_right = [t for r, t in q._tab["dir"] if r not in usados]
+        if len(q.pairs) < len(esq):
+            q.import_notes.append(f"A chave só define {len(q.pairs)} de {len(esq)} pares — confirme.")
         q.import_notes = [n for n in q.import_notes if "pares" not in n.lower()]
         return True
 
@@ -493,7 +530,7 @@ def _aplicar_chave(qs: List[Question], txt: str) -> bool:
         return True
 
     if tipo == "essay":
-        q.rubric = "Respostas esperadas:\n" + txt.strip()
+        q.rubric = "Chave de respostas:\n" + txt.strip()
         return True
     return False
 
@@ -554,7 +591,7 @@ def importar_docx(fonte, level: str = "A2", competence: str = "") -> Tuple[List[
             if (tipo_por_instrucao(txt) and not OPTION_LINE.match(txt) and not NUMBERED.match(txt)
                     and not GAP_WORD.search(txt) and not _linha_de_opcoes(txt) and len(txt) < 300):
                 fechar()
-                bloco["instr"] = txt
+                bloco["instr"] = re.sub(r"^\s*[IVX]{1,4}\s*[\.\)]\s*", "", txt)
                 continue
             bloco["linhas"].extend(l.strip() for l in txt.split("\n") if l.strip())
         else:

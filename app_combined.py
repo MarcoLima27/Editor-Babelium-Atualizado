@@ -293,7 +293,7 @@ with st.sidebar:
 
     st.markdown("**1. CRIAR & IMPORTAR**")
     _nav("📝 Criar Ficha Manual", "Dashboard")
-    _nav("📥 Importar Word / Retomar XML", "Importar")
+    _nav("📥 Importar Word / XML", "Importar")
     _nav("✨ Gerador IA", "Gerador_IA")
 
     st.markdown("---")
@@ -710,7 +710,7 @@ def render_editor_exportar():
         xml = build_moodle_xml(ta)
         st.download_button("📥 Descarregar XML", xml, f"{nome_ficheiro(ta.ta_name)}.xml", "application/xml", type="primary")
         st.caption("💡 Guarde este ficheiro: para continuar a trabalhar nesta ficha mais tarde, "
-                   "use **Importar → Retomar ficha (Moodle XML)**.")
+                   "use **Importar** (aceita o ficheiro .xml).")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -867,24 +867,23 @@ def _contar_tipos(qs):
 
 def render_importar():
     st.title("📥 Importar")
-    tab_word, tab_xml = st.tabs(["📄 Documento Word (.docx)", "🔁 Retomar ficha (Moodle XML)"])
+    st.caption("Carregue uma **ficha Word (.docx)** para extrair as perguntas, ou um **ficheiro Moodle XML (.xml)** "
+               "exportado por esta aplicação para continuar a trabalhar numa ficha.")
 
-    with tab_word:
-        st.caption("Extraia perguntas de um ficheiro .docx (Template BabeliUM) e adicione-as ao carrinho.")
+    with st.container(border=True):
+        up = st.file_uploader("Arraste ou selecione um ficheiro .docx ou .xml", type=["docx", "xml"], key="up_ficheiro")
+
+    if up is not None and up.name.lower().endswith(".docx"):
         if docx is None:
             st.error("A biblioteca `python-docx` não está instalada. Execute `pip install python-docx`.")
         else:
             with st.container(border=True):
-                st.markdown("#### Configuração de Importação")
+                st.markdown(f"#### 📄 Ficha Word: {up.name}")
                 c_nivel, c_comp = st.columns(2)
-                nivel = c_nivel.selectbox("Nível QECR das perguntas", NIVEIS,
+                nivel = c_nivel.selectbox("Nível QECR (se o documento não o indicar)", NIVEIS,
                                           index=NIVEIS.index(ta.default_level) if ta.default_level in NIVEIS else 1)
-                comp = c_comp.selectbox("Competência (opcional)", [SEM_COMP] + COMPETENCIAS)
-            with st.container(border=True):
-                st.markdown("#### Ficheiro Word")
-                up = st.file_uploader("Arraste ou selecione um ficheiro .docx", type=["docx"],
-                                      label_visibility="collapsed", key="up_docx")
-                if up is not None and st.button("🔄 Processar e Adicionar ao Carrinho", type="primary", width="stretch"):
+                comp = c_comp.selectbox("Competência (se a secção não a indicar)", [SEM_COMP] + COMPETENCIAS)
+                if st.button("🔄 Processar e Adicionar ao Carrinho", type="primary", width="stretch"):
                     with st.spinner("A extrair perguntas do documento..."):
                         try:
                             novas, rel = importar_docx(up, nivel, "" if comp == SEM_COMP else comp)
@@ -893,32 +892,34 @@ def render_importar():
                             st.error(f"Não foi possível ler o documento: {e}")
                     if novas:
                         inicio = len(ta.questions)
+                        if inicio == 0 and ta.ta_name.strip() in ("", "Ficha 1"):
+                            ta.ta_name = os.path.splitext(up.name)[0]
+                        if rel.get("nivel_doc"):
+                            ta.default_level = rel["nivel_doc"]
                         ta.questions.extend(novas)
                         st.session_state.imp_report = {
                             "titulo": f"{len(novas)} questões importadas de «{up.name}»",
                             "por_tipo": _contar_tipos(novas),
                             "rever": [f"**{inicio + i + 1}. {q.title}** — " + " ".join(q.import_notes)
                                       for i, q in enumerate(novas) if q.import_notes],
-                            "ignorado": rel["ignorado"] if rel else [],
-                            "chave": rel.get("chave", 0) if rel else 0,
-                            "nivel_doc": rel.get("nivel_doc") if rel else None,
+                            "ignorado": rel["ignorado"],
+                            "chave": rel.get("chave", 0),
+                            "nivel_doc": rel.get("nivel_doc"),
                         }
                         st.rerun()
                     elif rel is not None:
                         st.error("Nenhuma pergunta encontrada neste ficheiro. Verifique se o documento "
-                                 "segue o Template BabeliUM.")
+                                 "segue o formato das fichas BabeliUM.")
 
-    with tab_xml:
-        st.caption("Abra um ficheiro Moodle XML exportado por esta aplicação para continuar a editar a ficha. "
-                   "Também lê ficheiros Moodle XML de outras origens (tipos de pergunta suportados pelo editor).")
+    elif up is not None and up.name.lower().endswith(".xml"):
         with st.container(border=True):
-            up_x = st.file_uploader("Selecione o ficheiro .xml", type=["xml"], label_visibility="collapsed", key="up_xml")
+            st.markdown(f"#### 🔁 Retomar ficha: {up.name}")
             modo = st.radio("O que fazer com a ficha atual?",
                             ["Substituir a ficha atual", "Acrescentar à ficha atual"],
                             index=0 if not ta.questions else 1, horizontal=True)
-            if up_x is not None and st.button("🔁 Abrir ficha", type="primary", width="stretch"):
+            if st.button("🔁 Abrir ficha", type="primary", width="stretch"):
                 try:
-                    meta, novas, avisos = parse_moodle_xml(up_x.getvalue())
+                    meta, novas, avisos = parse_moodle_xml(up.getvalue())
                 except ValueError as e:
                     st.error(str(e))
                     meta, novas, avisos = None, [], None
@@ -931,13 +932,13 @@ def render_importar():
                             nova_ta.default_level = meta.get("default_level", nova_ta.default_level)
                             nova_ta.penalty = float(meta.get("penalty", nova_ta.penalty))
                         else:
-                            nova_ta.ta_name = os.path.splitext(up_x.name)[0]
+                            nova_ta.ta_name = os.path.splitext(up.name)[0]
                         nova_ta.questions = novas
                         st.session_state.ta = nova_ta
                     else:
                         ta.questions.extend(novas)
                     st.session_state.imp_report = {
-                        "titulo": f"{len(novas)} questões recuperadas de «{up_x.name}»"
+                        "titulo": f"{len(novas)} questões recuperadas de «{up.name}»"
                                   + ("" if meta else " (ficheiro Moodle XML externo)"),
                         "por_tipo": _contar_tipos(novas),
                         "rever": [f"**{q.title or q.ui_type}** — " + " ".join(q.import_notes)
