@@ -211,6 +211,8 @@ def build_moodle_xml(ta: TA, only_selected: bool = True) -> str:
             lines.append("    <penalty>0</penalty>")
             lines.append("    <responseformat>editor</responseformat>")
             lines.append('    <responsetemplate format="html"><text></text></responsetemplate>')
+            if q.rubric.strip():
+                lines.append(f'    <graderinfo format="html"><text>{cdata(text_to_html(q.rubric))}</text></graderinfo>')
             lines.append("  </question>")
 
     lines.append("</quiz>")

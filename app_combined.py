@@ -546,6 +546,9 @@ def render_editor_questao():
                 o.is_correct = (sel == "V")
         if st.button("➕ Frase"):
             q.options.append(ChoiceOption(new_id("o"), "", True)); st.rerun()
+        if q.tf_require_correction:
+            q.rubric = st.text_area("Correções esperadas (só o docente vê, ao corrigir no Moodle)", q.rubric,
+                                    height=90, key=f"rub_{q.qid}")
 
     elif mt == "matching":
         q.shuffle_options = st.toggle("Baralhar as respostas no Moodle", value=q.shuffle_options, key=f"shuf_{q.qid}")
@@ -569,6 +572,8 @@ def render_editor_questao():
 
     elif mt == "essay":
         st.caption("O aluno responde em texto livre; a correção é feita pelo docente no Moodle.")
+        q.rubric = st.text_area("Respostas esperadas / critérios (só o docente vê, ao corrigir no Moodle)", q.rubric,
+                                height=110, key=f"rub_{q.qid}")
 
     # Problemas desta questão
     probs = validate_question(q, "Esta questão")
@@ -838,6 +843,10 @@ def _mostrar_relatorio():
         if rep.get("por_tipo"):
             st.markdown(" · ".join(f"{TYPE_ICON.get(t, '')} {_UI_LABEL_IMP.get(t, t)}: **{n}**"
                                    for t, n in rep["por_tipo"].items()))
+        if rep.get("chave"):
+            st.info(f"🔑 Respostas corretas lidas da **Chave de respostas** em {rep['chave']} exercício(s).")
+        if rep.get("nivel_doc"):
+            st.caption(f"Nível indicado no documento: **{rep['nivel_doc']}** (aplicado às questões).")
         if rep.get("rever"):
             st.warning(f"**{len(rep['rever'])} questão(ões) precisam de revisão** (marcadas com ⚠️ no painel):")
             for linha in rep["rever"]:
@@ -891,6 +900,8 @@ def render_importar():
                             "rever": [f"**{inicio + i + 1}. {q.title}** — " + " ".join(q.import_notes)
                                       for i, q in enumerate(novas) if q.import_notes],
                             "ignorado": rel["ignorado"] if rel else [],
+                            "chave": rel.get("chave", 0) if rel else 0,
+                            "nivel_doc": rel.get("nivel_doc") if rel else None,
                         }
                         st.rerun()
                     elif rel is not None:
