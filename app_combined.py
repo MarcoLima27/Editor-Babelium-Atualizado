@@ -39,9 +39,10 @@ except ImportError as e:
 # ══════════════════════════════════════════════════════════════════
 # CONFIGURAÇÃO DA PÁGINA
 # ══════════════════════════════════════════════════════════════════
+_ICONE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "img", "babelium_icone.png")
 st.set_page_config(
     page_title="BabeliUM Editor",
-    page_icon="📝",
+    page_icon=_ICONE if os.path.exists(_ICONE) else "📝",
     layout="wide",
     initial_sidebar_state="expanded"
 )
@@ -71,6 +72,15 @@ div[data-testid="stDataFrameResizable"] {
     border-radius: 8px;
     overflow: hidden;
 }
+/* Cabeçalho da barra lateral: símbolos + nomes em texto */
+.bb-marca { padding: 4px 2px 0 2px; }
+.bb-linha { display: flex; align-items: center; gap: 14px; }
+.bb-uminho { height: 40px; width: auto; flex: none; }
+.bb-babel { height: 54px; width: auto; flex: none; }
+.bb-inst { font-size: 0.95rem; font-weight: 600; line-height: 1.2; letter-spacing: 0.01em; }
+.bb-app { font-size: 1.3rem; font-weight: 700; line-height: 1.15; letter-spacing: -0.01em; }
+.bb-sub { font-size: 0.74rem; opacity: 0.62; line-height: 1.3; margin-top: 3px; }
+.bb-sep { height: 1px; margin: 16px 0; background: rgba(128, 128, 128, 0.25); }
 </style>
 """, unsafe_allow_html=True)
 
@@ -122,6 +132,15 @@ ta = st.session_state.ta
 # ══════════════════════════════════════════════════════════════════
 # HELPERS
 # ══════════════════════════════════════════════════════════════════
+@st.cache_data
+def _img_b64(caminho: str) -> str:
+    """Imagem em data URI, para a pôr dentro de HTML (vazio se o ficheiro não existir)."""
+    import base64
+    if not os.path.exists(caminho):
+        return ""
+    with open(caminho, "rb") as f:
+        return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+
 def go(view: str):
     st.session_state.view = view
     st.rerun()
@@ -266,21 +285,26 @@ def obter_exemplo_ia(lingua, nivel, topico, tipo_pergunta):
 # ══════════════════════════════════════════════════════════════════
 with st.sidebar:
     pasta_atual = os.path.dirname(os.path.abspath(__file__))
-    cam_uminho  = os.path.join(pasta_atual, "img", "Logo_Uminho.png")
-    cam_babel   = os.path.join(pasta_atual, "img", "Logo_babeliUM.jpg")
 
-    if os.path.exists(cam_uminho):
-        st.image(cam_uminho, width=180)
-    else:
-        st.header("UMinho")
-
-    st.write("")
-    c_txt, c_img = st.columns([2, 1])
-    with c_txt:
-        st.markdown("<h3 style='margin:0; padding-top:15px; text-align:right; font-size:1.2rem;'>BabeliUM Editor</h3>", unsafe_allow_html=True)
-    with c_img:
-        if os.path.exists(cam_babel): st.image(cam_babel, width=70)
-        else: st.write("📝")
+    # Símbolos sem fundo (img/uminho_simbolo.png, img/babelium_simbolo.png); os nomes vão em texto,
+    # na cor do tema, para se lerem bem no modo claro e no escuro.
+    s_uminho = _img_b64(os.path.join(pasta_atual, "img", "uminho_simbolo.png"))
+    s_babel = _img_b64(os.path.join(pasta_atual, "img", "babelium_simbolo.png"))
+    st.markdown(f"""
+<div class="bb-marca">
+  <div class="bb-linha">
+    {f'<img src="{s_uminho}" class="bb-uminho" alt="Universidade do Minho">' if s_uminho else ''}
+    <div><div class="bb-inst">Universidade do Minho</div>
+         <div class="bb-sub">Escola de Letras, Artes e Ciências Humanas</div></div>
+  </div>
+  <div class="bb-sep"></div>
+  <div class="bb-linha">
+    {f'<img src="{s_babel}" class="bb-babel" alt="BabeliUM">' if s_babel else ''}
+    <div><div class="bb-app">BabeliUM Editor</div>
+         <div class="bb-sub">Centro de Línguas · Moodle XML</div></div>
+  </div>
+</div>
+""", unsafe_allow_html=True)
 
     st.markdown("---")
 
