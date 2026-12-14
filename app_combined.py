@@ -817,7 +817,15 @@ def render_triagem():
 
     with c_exp:
         st.markdown("#### 💾 Exportação de Conteúdos")
-        csv = df.drop(columns=["Estado"]).to_csv(index=False).encode("utf-8")
+        # CSV para o Excel em português: ";" como separador, vírgula decimal e BOM (acentos corretos).
+        # Usa a tabela já editada e mantém o Estado ("rever"), sem os ícones.
+        tabela = edited.copy()
+        tabela["Exportar"] = tabela["Exportar"].map(lambda v: "Sim" if v else "Não")
+        tabela["Estado"] = tabela["Estado"].map(
+            lambda e: "OK" if e == "✅" else e.replace("❌ ", "").replace("⚠️ ", "").strip())
+        tabela["Tipo"] = [q.ui_type if (q := get_question_by_id(qid)) else t
+                          for qid, t in zip(tabela.index, tabela["Tipo"])]
+        csv = tabela.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig")
         st.download_button(
             label="📥 Descarregar Tabela (CSV)",
             data=csv,

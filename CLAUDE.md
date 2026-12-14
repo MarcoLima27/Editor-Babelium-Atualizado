@@ -101,6 +101,10 @@ Formatos de célula já vistos:
 | Curso_Semestral_de_PLE_A2.TA8 | 14 | 0 | 2 («sugestão:» em Gramática I; «já» repetido em Gramática II, intencionais) | 6 |
 | Curso_Semestral_de_PLE_A2.TA9 | 8 | 0 | 1 («já» repetido em Gramática II, intencional) | 6 |
 | Curso_Semestral_de_PLE_A2.TA10 | 7 | 0 | 1 (pronome repetido na chave do V, intencional) | 5 |
+| Ficha_Demo_PLE_A2 (defesa) | 7 | 0 | 1 (texto de apoio marcado «rever», para a demonstração) | 2 |
+
+Um bloco só com texto de apoio ("Leia o texto seguinte:" + texto) não conta como exercício I, II…; fica com o título
+"Secção (texto de apoio)".
 
 Template BabeliUM vazio (`Template BabeliUM.docx`): 19 questões, 9 erros só por campos por preencher; as alíneas
 na mesma linha com `*` são lidas corretamente.

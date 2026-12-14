@@ -729,6 +729,13 @@ def importar_docx(fonte, level: str = "A2", competence: str = "") -> Tuple[List[
         if bloco["instr"] or bloco["linhas"] or bloco["tabelas"]:
             novas = classificar_bloco(bloco["instr"], bloco["linhas"], bloco["tabelas"], dict(ctx))
             secao = ctx["section"] or "Exercício"
+            if all(q.moodle_type == "description" for q in novas):
+                # só texto de apoio (ex.: "Leia o texto seguinte:"): não conta como exercício I, II…
+                for q in novas:
+                    q.title = f"{secao} (texto de apoio)"
+                    perguntas.append(q)
+                bloco.update(instr="", linhas=[], tabelas=[])
+                return
             n_ex = contador[secao] = contador.get(secao, 0) + 1
             for q in novas:
                 item = getattr(q, "_item", "")
@@ -791,7 +798,14 @@ def importar_docx(fonte, level: str = "A2", competence: str = "") -> Tuple[List[
             txt = resposta(secao, n_ex)
             if txt and _aplicar_chave(qs, txt):
                 relatorio["chave"] += 1
-        sem = [f"{s} {_romano(n)}" for s, n, qs in exercicios if qs and not resposta(s, n)]
+        def resolvida(q):              # já tem resposta na própria ficha (*, (x), (V)/(F)) ou é Ensaio
+            if q.moodle_type.startswith("multichoice"):
+                return any(o.is_correct for o in q.options)
+            if q.moodle_type == "truefalse":
+                return not getattr(q, "_sem_marca", 0)
+            return q.moodle_type in ("essay", "description")
+        sem = [f"{s} {_romano(n)}" for s, n, qs in exercicios
+               if qs and not resposta(s, n) and not all(resolvida(q) for q in qs)]
         if sem:
             relatorio["ignorado"].append("Sem resposta na chave: " + ", ".join(sem))
     elif em_chave:
